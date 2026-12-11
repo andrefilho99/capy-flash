@@ -324,15 +324,21 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
 
             if (speculative_backend == SpeculativeBackend::DFlash2 &&
                 sequence.dflash_context_frontier < base) {
-                const std::array<std::uint32_t, 1> append_lanes{lane};
-                const std::array<std::uint32_t, 1> append_starts{sequence.dflash_context_frontier};
-                const std::array<std::uint32_t, 1> append_counts{base -
-                                                                 sequence.dflash_context_frontier};
-                enqueue_dflash_context_append(append_lanes, append_starts, append_counts);
-                timing.begin_wait();
-                device.synchronize();
-                timing.end_wait();
-                sequence.dflash_context_frontier = base;
+                while (sequence.dflash_context_frontier < base) {
+                    const std::uint32_t chunk = std::min<std::uint32_t>(
+                        draft_window + 1U, base - sequence.dflash_context_frontier);
+                    const std::array<std::uint32_t, 1> append_lanes{lane};
+                    const std::array<std::uint32_t, 1> append_starts{
+                        sequence.dflash_context_frontier};
+                    const std::array<std::uint32_t, 1> append_counts{chunk};
+                    enqueue_dflash_context_append(append_lanes, append_starts, append_counts);
+                    timing.begin_wait();
+                    device.synchronize();
+                    timing.end_wait();
+                    sequence.dflash_context_frontier += chunk;
+                    work.reset();
+                    timing.resume_submit();
+                }
                 commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
                 work.reset();
                 timing.resume_submit();
