@@ -163,6 +163,58 @@ namespace {
 // The staged path's local combine of allreduce_sum_f32: one IEEE FP32 addition per element (the
 // mailbox kernel's arithmetic, so the transports agree bit for bit) and the optional single BF16
 // rounding of the sum.
+
+__global__ void p2p_pull_u128_kernel(uint4* __restrict__ dst, const uint4* __restrict__ src,
+                                     std::size_t n_vec) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_vec;
+         i += stride) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void allreduce_f32_p2p_to_bf16_v4_kernel(const float4* __restrict__ local_partial,
+                                                    const float4* __restrict__ peer_partial,
+                                                    uint2* __restrict__ bf16_out,
+                                                    std::size_t n_vec) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_vec;
+         i += stride) {
+        const float4 a = local_partial[i];
+        const float4 b = peer_partial[i];
+        const __nv_bfloat162 v0 = __floats2bfloat162_rn(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
+        const __nv_bfloat162 v1 = __floats2bfloat162_rn(__fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        uint2 packed;
+        packed.x    = *reinterpret_cast<const unsigned*>(&v0);
+        packed.y    = *reinterpret_cast<const unsigned*>(&v1);
+        bf16_out[i] = packed;
+    }
+}
+
+void launch_p2p_pull_u128(void* dst, const void* src, std::size_t bytes, cudaStream_t stream) {
+    const std::size_t n_vec = bytes / 16;
+    constexpr int kThreads  = 256;
+    const std::size_t want  = (n_vec + kThreads - 1) / kThreads;
+    const int blocks        = static_cast<int>(want < 64 ? (want < 1 ? 1 : want) : 64);
+    p2p_pull_u128_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<uint4*>(dst), static_cast<const uint4*>(src), n_vec);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_allreduce_f32_p2p_to_bf16_v4(const float* local_partial, const float* peer_partial,
+                                         __nv_bfloat16* bf16_out, std::size_t count,
+                                         cudaStream_t stream) {
+    const std::size_t n_vec = count / 4;
+    constexpr int kThreads  = 256;
+    const std::size_t want  = (n_vec + kThreads - 1) / kThreads;
+    const int blocks        = static_cast<int>(want < 64 ? (want < 1 ? 1 : want) : 64);
+    allreduce_f32_p2p_to_bf16_v4_kernel<<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const float4*>(local_partial),
+        reinterpret_cast<const float4*>(peer_partial),
+        reinterpret_cast<uint2*>(bf16_out), n_vec);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void allreduce_f32_combine_kernel(float* __restrict__ partial,
                                              const float* __restrict__ peer,
                                              __nv_bfloat16* __restrict__ bf16_out,
@@ -1279,7 +1331,14 @@ void allreduce_sum(const std::array<Tensor, 2>& buffer, const std::array<Tensor,
             const DeviceContext& local = *ec.dev[rank];
             CurrentDeviceGuard::set(local.device);
             CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.inputs_ready(1 - rank), 0));
-            CUDA_CHECK(pull_peer(staging[rank].data, buffer[1 - rank].data, bytes, local.stream));
+            if (bytes <= 262144 && (bytes % 16) == 0 &&
+                (reinterpret_cast<std::uintptr_t>(staging[rank].data) % 16) == 0 &&
+                (reinterpret_cast<std::uintptr_t>(buffer[1 - rank].data) % 16) == 0 &&
+                pair_can_access_peer(ec.dev[0]->device, ec.dev[1]->device)) {
+                launch_p2p_pull_u128(staging[rank].data, buffer[1 - rank].data, bytes, local.stream);
+            } else {
+                CUDA_CHECK(pull_peer(staging[rank].data, buffer[1 - rank].data, bytes, local.stream));
+            }
             CUDA_CHECK(cudaEventRecord(events.pull_done(rank), local.stream));
         }
     }
@@ -1362,6 +1421,26 @@ void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Te
             CurrentDeviceGuard::set(local.device);
             CUDA_CHECK(cudaEventRecord(events.pull_done(rank), local.stream));
         }
+    } else if (bf16_out != nullptr && bytes <= 262144 && (count % 4) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(partial[0].data) % 16) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(partial[1].data) % 16) == 0 &&
+               pair_can_access_peer(ec.dev[0]->device, ec.dev[1]->device)) {
+        for (int rank = 0; rank < 2; ++rank) {
+            const DeviceContext& local = *ec.dev[rank];
+            CurrentDeviceGuard::set(local.device);
+            CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.inputs_ready(1 - rank), 0));
+            launch_allreduce_f32_p2p_to_bf16_v4(
+                static_cast<const float*>(partial[rank].data),
+                static_cast<const float*>(partial[1 - rank].data), out_data(rank), count,
+                local.stream);
+            CUDA_CHECK(cudaEventRecord(events.pull_done(rank), local.stream));
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            const DeviceContext& local = *ec.dev[rank];
+            CurrentDeviceGuard::set(local.device);
+            CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.pull_done(1 - rank), 0));
+        }
+        return;
     } else {
         for (int rank = 0; rank < 2; ++rank) {
             const DeviceContext& local = *ec.dev[rank];
