@@ -39,14 +39,21 @@ std::size_t dflash_proposal_workspace_split(const SequencePlanImpl& plan, std::i
     const std::int32_t hidden  = dimension(config.hidden_size);
     const std::int32_t columns = width * batch;
     const std::int32_t mask    = drafts * batch;
-    const ops::AttentionHeadGeometry heads{128, 16, 4};
+    const ops::AttentionHeadGeometry heads{128, dimension(draft.attention.num_attention_heads) / 2, dimension(draft.attention.num_key_value_heads) / 2};
     WorkspaceLayoutBuilder layout;
     reserve_matrix(layout, DType::BF16, hidden, columns); // residual
     reserve_matrix(layout, DType::BF16, hidden, columns); // all-reduce staging
     const auto prepare = [&] {
         (void)workspace::dflash2_branch(layout, config, draft, width, batch);
-        reserve_scratch(layout, ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                                    width, width, batch, batch));
+        if (hidden == 5120) {
+            reserve_scratch(
+                layout, ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+                            width, width, batch, batch));
+        } else {
+            reserve_matrix(layout, DType::BF16, hidden, columns);
+            reserve_linear(layout, parameters.draft->layers.front().attention_conv->kernel_projection,
+                           columns, columns);
+        }
     };
     for (const auto& block : parameters.draft->layers) {
         {
@@ -55,6 +62,11 @@ std::size_t dflash_proposal_workspace_split(const SequencePlanImpl& plan, std::i
             reserve_matrix(layout, DType::BF16, 128 * heads.query_heads, columns);
             reserve_matrix(layout, DType::BF16, 128 * heads.kv_heads, columns);
             reserve_matrix(layout, DType::BF16, 128 * heads.kv_heads, columns);
+            if (hidden != 5120) {
+                reserve_matrix(layout, DType::BF16,
+                               128 * (heads.query_heads + 2 * heads.kv_heads), columns);
+                reserve_linear(layout, block.query_key_value, columns, columns);
+            }
             reserve_matrix(layout, DType::BF16, 128 * heads.query_heads, columns);
             reserve_scratch(layout,
                             ops::sliding_window_attention_head_block_workspace_capacity_bytes(
@@ -331,6 +343,13 @@ WorkspacePlan build_qwen3_5_head_workspace_plan_tp2(const SequencePlanImpl& plan
             out.mtp_round = std::max({out.mtp_round, verification(batch), finish(alignment),
                                       finish(ar), finish(proposals), accept});
         }
+    } else if (plan.inputs.speculative_backend == SpeculativeBackend::DFly2) {
+        for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.inputs.max_concurrency);
+             ++batch) {
+            out.dflash_round =
+                std::max({out.dflash_round, verification(batch), dflash_accept_workspace(plan, batch),
+                          static_cast<std::size_t>(256ULL * 1024ULL * 1024ULL)});
+        }
     } else {
         // DFlash2: rank 0 appends the prefill features to the drafter's context after each chunk's
         // text schedule, and a round runs rank 0's context append and proposal, the two-device
@@ -380,7 +399,8 @@ void validate_tensor_parallel_options(const execution::Parameters& parameters,
         // The full output head is split by vocabulary rows across the ranks, and the DFlash2
         // candidate ranking has a vocabulary-split form only for the optimized head.
         if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
-            options.speculative.proposal_head != ProposalHead::Optimized) {
+            options.speculative.proposal_head != ProposalHead::Optimized &&
+            !parameters.model.config().text.qwen4()) {
             throw std::invalid_argument(
                 "tensor-parallel DFlash2 requires the optimized proposal head (--lm-head-draft)");
         }

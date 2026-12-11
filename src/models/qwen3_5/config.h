@@ -192,11 +192,31 @@ struct DraftConfig {
     DFlash2Config dflash2;
 };
 
+struct DFly2Config {
+    AttentionConfig attention;
+    std::uint32_t intermediate_size                   = 0;
+    std::uint32_t num_hidden_layers                   = 0;
+    float rms_norm_eps                                = 0;
+    float rope_theta                                  = 0;
+    float partial_rotary_factor                       = 0.25F;
+    std::vector<std::uint32_t> target_kv_layers;
+    std::uint32_t block_size                          = 6;
+    std::uint32_t mask_token_id                       = 0;
+    std::uint32_t hidden_correction_intermediate_size = 2048;
+    std::uint32_t hidden_correction_topk              = 128;
+    std::uint32_t attentive_correction_max_slots      = 16;
+    bool mtp_fusion                                   = true;
+    bool enable_hidden_correction                     = true;
+    bool attentive_correction                         = true;
+    bool attentive_correction_block_gated             = true;
+};
+
 struct Config {
     TextConfig text;
     std::optional<VisionConfig> vision;
     bool mtp = false;
     std::optional<DraftConfig> draft;
+    std::optional<DFly2Config> dfly2;
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);

@@ -179,8 +179,12 @@ void sliding_window_attention_head_block_launch(
     const Tensor& valid_columns, const Tensor& lanes, float scale,
     const CyclicKVCacheLayerView& context, const SlidingWindowAttentionPlan& plan,
     Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream) {
-    constexpr int QHeads  = kSlidingWindowHeadBlockQHeads;
-    constexpr int KVHeads = kSlidingWindowHeadBlockKVHeads;
+    const auto dispatch_heads = [&]<int QHeads, int KVHeads>() {
+    if constexpr (QHeads == 8 && KVHeads == 1) {
+        if (q.ne[2] > 8) {
+            throw std::invalid_argument("sliding_window_attention head block 8/1: T must be <= 8");
+        }
+    }
     const bool direct     = plan.route == SlidingWindowAttentionRoute::Direct;
     if ((plan.window != 2048 && plan.window != 4096) ||
         context.capacity != static_cast<std::uint32_t>(plan.window) || plan.key_block != 32 ||
@@ -191,14 +195,16 @@ void sliding_window_attention_head_block_launch(
         constexpr int KeyBlock = 32;
         constexpr std::size_t SmemBytes =
             2u * KeyBlock * kContextQueryHeadDim * sizeof(__nv_bfloat16);
-        if (plan.warps != Warps)
+        if (QHeads == 16 && plan.warps != Warps)
             throw std::invalid_argument(
                 "sliding_window_attention head block: inconsistent query layout");
         const auto partial = [&]<bool Direct>() {
+            if constexpr (QHeads != 8 || Tokens <= 8) {
+            constexpr int EffectiveWarps = (QHeads == 8) ? ((Tokens * 8 + 15) / 16) : Warps;
             const dim3 grid(KVHeads, Direct ? 1 : plan.split_capacity, q.ne[3]);
-            sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, Direct, QHeads,
-                                                          KVHeads>
-                <<<grid, Warps * 32, SmemBytes, stream>>>(
+            sliding_window_attention_split_partial_kernel<Tokens, EffectiveWarps, KeyBlock, Direct,
+                                                          QHeads, KVHeads>
+                <<<grid, EffectiveWarps * 32, SmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(query_k.data),
                     static_cast<const __nv_bfloat16*>(query_v.data),
@@ -212,6 +218,7 @@ void sliding_window_attention_head_block_launch(
                     static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                     static_cast<__nv_bfloat16*>(out.data));
             CUDA_CHECK(cudaGetLastError());
+            }
         };
         if (direct) {
             partial.template operator()<true>();
@@ -236,6 +243,11 @@ void sliding_window_attention_head_block_launch(
         else
             reduce.template operator()<1>();
     });
+    };
+    if (q.ne[1] == 8 && query_k.ne[1] == 1)
+        dispatch_heads.template operator()<8, 1>();
+    else
+        dispatch_heads.template operator()<kSlidingWindowHeadBlockQHeads, kSlidingWindowHeadBlockKVHeads>();
 }
 
 } // namespace ninfer::ops::detail

@@ -47,7 +47,8 @@ struct Qwen4DraftHead {
     bool split = false;
     LinearParameters peer;
     std::int32_t peer_rows        = 0;
-    const std::int32_t* token_ids = nullptr; // device I32 [rows()]: shortlist row -> token ID
+    const std::int32_t* token_ids      = nullptr; // device I32 [rows()]: shortlist row -> token ID
+    const std::int32_t* peer_token_ids = nullptr; // rank 1 copy when split
 
     [[nodiscard]] std::int32_t rows() const noexcept {
         return prefix_rows + extra_rows + peer_rows;

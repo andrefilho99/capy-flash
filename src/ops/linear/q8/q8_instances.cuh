@@ -38,5 +38,17 @@ using WarpRowR4P8    = Q8A16WarpRowSchedule<4, 4, 1, 8, 8>;
 using WarpRowR4P8T8  = Q8A16WarpRowSchedule<4, 8, 1, 8, 4>;
 using WarpRowR4P2    = Q8A16WarpRowSchedule<4, 4, 1, 2, 1>;
 using WarpRowR4P2T8  = Q8A16WarpRowSchedule<4, 8, 1, 2, 1>;
+using WarpRowR4P4    = Q8A16WarpRowSchedule<4, 4, 1, 4, 4>;
+using WarpRowR4P4T8  = Q8A16WarpRowSchedule<4, 8, 1, 4, 2>;
+using WarpRowR4P12   = Q8A16WarpRowSchedule<4, 4, 1, 12, 8>;
+using WarpRowR4P12T8 = Q8A16WarpRowSchedule<4, 8, 1, 12, 4>;
+using WarpRowR1W4P2  = Q8A16WarpRowSchedule<1, 4, 4, 2, 8>;
+using WarpRowR1W4P2T8 = Q8A16WarpRowSchedule<1, 8, 4, 2, 4>;
+using WarpRowR2W2P8  = Q8A16WarpRowSchedule<2, 4, 2, 8, 8>;
+using WarpRowR2W2P8T8 = Q8A16WarpRowSchedule<2, 8, 2, 8, 4>;
+using WarpRowR2W2P12 = Q8A16WarpRowSchedule<2, 4, 2, 12, 4>;
+using WarpRowR2W2P12T8 = Q8A16WarpRowSchedule<2, 8, 2, 12, 2>;
+using WarpRowR1W4P10 = Q8A16WarpRowSchedule<1, 4, 4, 10, 8>;
+using WarpRowR1W4P10T8 = Q8A16WarpRowSchedule<1, 8, 4, 10, 4>;
 } // namespace q8_instances
 } // namespace ninfer::ops::detail

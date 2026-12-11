@@ -86,6 +86,9 @@ public:
         explicit FifoSnapshot(const std::deque<RequestPtr>& pending)
             : requests_(pending.begin(), pending.end()) {}
 
+        explicit FifoSnapshot(std::vector<RequestPtr> requests)
+            : requests_(std::move(requests)) {}
+
         std::vector<RequestPtr> requests_;
 
         friend class Scheduler;
@@ -152,6 +155,10 @@ public:
                 return queued->publication_order > request->publication_order;
             });
         pending.insert(later, std::move(request));
+    }
+
+    [[nodiscard]] static FifoSnapshot ordered_snapshot(std::vector<RequestPtr> requests) {
+        return FifoSnapshot(std::move(requests));
     }
 
     template <class Slots>

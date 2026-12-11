@@ -22,7 +22,8 @@ void project_score_tile_split(const Tensor& hidden, const Tensor& logits);
 // True when rank 1 keeps its own copy of every retained target hidden: at tensor-parallel
 // width 2 under MTP, whose bridge reads it on both ranks.
 [[nodiscard]] bool peer_retains_hidden() const noexcept {
-    return peer != nullptr && speculative_backend == SpeculativeBackend::Mtp;
+    return peer != nullptr && (speculative_backend == SpeculativeBackend::Mtp ||
+                               speculative_backend == SpeculativeBackend::DFly2);
 }
 
 // Rank 1's copy of `sequence.tail_hidden` (peer_retains_hidden() only).

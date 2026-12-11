@@ -6,8 +6,10 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/execution/workspace.h"
 #include "models/qwen3_5/execution/tp2/draft_split.h"
+#include "ops/host_moe/host_moe_mailbox.h"
 
 #include "core/nvtx.h"
+#include "ninfer/ops/dflash2_draft.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/tp2/context_kv_materialize.h"
@@ -176,7 +178,24 @@ void prepare_dynamic_branch(ExecutionCore& execution, const Tensor& residual, co
                             float eps, const DynamicConvParameters& weights,
                             workspace::DFlash2BranchRoots& branch) {
     auto scope      = execution.work.scope();
+    const int h     = residual.ne[0];
     const int width = residual.ne[1], batch = residual.ne[2];
+    if (h != 5120) {
+        const int cols   = width * batch;
+        Tensor normed    = execution.work.alloc(DType::BF16, {h, width, batch});
+        Tensor norm_flat = normed.view({h, cols});
+        ops::rmsnorm(residual.view({h, cols}), norm, eps, false, norm_flat, execution.device.stream);
+        Tensor coeff_flat = branch.finish_delta.view({branch.finish_delta.ne[0], cols});
+        project(norm_flat, weights.kernel_projection, coeff_flat, execution.work,
+                execution.device.stream);
+        for (int b = 0; b < batch; ++b) {
+            Tensor x_b   = normed.slice(2, b, 1).view({h, width});
+            Tensor c_b   = branch.finish_delta.slice(2, b, 1).view({branch.finish_delta.ne[0], width});
+            Tensor out_b = branch.prepared.slice(2, b, 1).view({h, width});
+            ops::dynamic_conv_input(x_b, c_b, weights.base_kernel, out_b, execution.device.stream);
+        }
+        return;
+    }
     WorkspaceArena scratch(execution.work.alloc_bytes(
         ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(width, width, batch,
                                                                            batch)));
@@ -451,6 +470,14 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         staged_draft.reset();
         ops::speculative_prepare_verify_inputs(anchors, drafts, frontiers, extents, verify_ids,
                                                target_positions, stream);
+        if (state.execution.qwen4 != nullptr &&
+            state.execution.qwen4->dflash_ple_verify_ids != nullptr &&
+            state.execution.qwen4->dflash_ple_ready != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(state.execution.qwen4->dflash_ple_verify_ids,
+                                       verify_ids.data, verify_ids.bytes(),
+                                       cudaMemcpyDeviceToHost, stream));
+            ops::host::raise_device_flag(stream, state.execution.qwen4->dflash_ple_ready);
+        }
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,

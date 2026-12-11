@@ -1012,6 +1012,124 @@ __global__ void moe_bank_sum_kernel(const std::int32_t* __restrict__ ids,
 // row's dot (row_dot<kDownLanes>), the group's sum ((l0 + l1) + (l2 + l3)), the divisor, the BF16
 // rounding of o and the weight; then the pass's terms in a pairwise tree over the groups, and the
 // passes in order. Positions outside the bank add +0.
+
+template <int Intermediate>
+__global__ void __launch_bounds__(kThreads)
+    moe_bank_down_fast_kernel(const std::int32_t* __restrict__ ids,
+                              const float* __restrict__ weights,
+                              const __nv_bfloat16* __restrict__ hidden_in, MoeBankPlane down,
+                              MoeBankShape shape, bool accumulate, float* __restrict__ partial) {
+    static_assert(Intermediate == 256 || Intermediate == 512);
+    constexpr int kGroups = Intermediate / 16; // 16 or 32
+    constexpr int kTiles  = Intermediate / 64; // 4 or 8
+    constexpr int kBytes  = Intermediate / 2;  // 128 or 256
+    constexpr int kVecs   = Intermediate / 8;  // 32 or 64 uint4s per expert
+
+    __shared__ int s_n;
+    __shared__ int s_b[8];
+    __shared__ int s_a[8];
+    __shared__ float s_w[8];
+    alignas(16) __shared__ __nv_bfloat16 s_h[8][Intermediate];
+
+    const int token = static_cast<int>(blockIdx.x);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int row   = static_cast<int>(blockIdx.y) * kWarps + warp;
+
+    if (tid == 0) {
+        int n = 0;
+        for (int j = 0; j < shape.top_k; ++j) {
+            const int assignment = token * shape.top_k + j;
+            const int id         = ids[assignment];
+            const int b          = id - shape.first_expert;
+            if (id >= 0 && b >= 0 && b < shape.experts) {
+                s_b[n] = b;
+                s_a[n] = assignment;
+                s_w[n] = weights[assignment];
+                ++n;
+            }
+        }
+        s_n = n;
+    }
+    pdl_enter();
+    __syncthreads();
+
+    const int n = s_n;
+    if (n == 0) {
+        if (row < shape.hidden && lane == 0 && !accumulate) {
+            partial[static_cast<std::int64_t>(token) * shape.hidden + row] = 0.0F;
+        }
+        return;
+    }
+
+    for (int idx = tid; idx < n * kVecs; idx += kThreads) {
+        const int a_idx = idx / kVecs;
+        const int vec   = idx % kVecs;
+        const auto* src = reinterpret_cast<const uint4*>(
+            hidden_in + static_cast<std::int64_t>(s_a[a_idx]) * Intermediate + vec * 8);
+        auto* dst = reinterpret_cast<uint4*>(&s_h[a_idx][vec * 8]);
+        *dst      = *src;
+    }
+    __syncthreads();
+
+    if (row >= shape.hidden) { return; }
+
+    const int slot     = lane >> 4; // 0 or 1 (2 experts per warp)
+    const int lane16   = lane & 15;
+    const auto* scales = down.data + down.scale_offset;
+    float sum          = 0.0F;
+
+    for (int a0 = 0; a0 < n; a0 += 2) {
+        const int a = a0 + slot;
+        float dot   = 0.0F;
+        std::int64_t parent_row = 0;
+        if (a < n) {
+            parent_row = down.row_begin + static_cast<std::int64_t>(s_b[a]) * shape.hidden + row;
+            const auto* codes        = down.data + parent_row * kBytes;
+            const std::int64_t inner = parent_row % 128;
+            const std::int64_t tile_base =
+                (parent_row / 128) * kTiles * 512 + (inner % 32) * 16 + (inner / 32) * 4;
+#pragma unroll
+            for (int g = lane16; g < kGroups; g += 16) {
+                const uint2 packed = *reinterpret_cast<const uint2*>(codes + g * 8);
+                const std::uint8_t scale =
+                    static_cast<std::uint8_t>(scales[tile_base + (g / 4) * 512 + g % 4]);
+                const auto* vg = reinterpret_cast<const uint4*>(&s_h[a][g * 16]);
+                const uint4 v0 = vg[0], v1 = vg[1];
+                const std::uint32_t vw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                float block               = 0.0F;
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const std::uint32_t word = c < 4 ? packed.x : packed.y;
+                    const float2 w           = e2m1x2((word >> ((c % 4) * 8)) & 0xFFU);
+                    const float2 act =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vw[c]));
+                    block = fmaf(w.x, act.x, block);
+                    block = fmaf(w.y, act.y, block);
+                }
+                dot = fmaf(block, e4m3fn(scale), dot);
+            }
+        }
+#pragma unroll
+        for (int offset = 1; offset < 16; offset <<= 1) {
+            dot += __shfl_xor_sync(kFullWarpMask, dot, offset);
+        }
+        float term = 0.0F;
+        if (a < n) {
+            const float o = bf16_round(dot / row_divisor(down, parent_row));
+            term          = __fmul_rn(s_w[a], o);
+        }
+        term += __shfl_xor_sync(kFullWarpMask, term, 16);
+        sum = __fadd_rn(sum, term);
+    }
+
+    if (lane == 0) {
+        float* out = partial + static_cast<std::int64_t>(token) * shape.hidden + row;
+        *out       = accumulate ? __fadd_rn(*out, sum) : sum;
+    }
+}
+
 constexpr int kDownLanes = 4;
 constexpr int kDownSlots = 32 / kDownLanes;
 
@@ -1154,8 +1272,18 @@ void moe_bank_capped_swiglu_launch(const Tensor& x, const Tensor& ids, const Ten
     launch_maybe_dependent(dependent, gate_grid, dim3(kThreads), 0, stream, moe_bank_gate_up_kernel,
                            xp, idp, gate_up, shape, activation, hidden);
     const dim3 down_grid(static_cast<unsigned>(shape.tokens), (shape.hidden + kWarps - 1) / kWarps);
-    launch_maybe_dependent(dependent, down_grid, dim3(kThreads), 0, stream, moe_bank_down_kernel,
-                           idp, wp, hidden, down, shape, accumulate, pp);
+    if (down.nvfp4 && shape.intermediate == 512 && shape.top_k <= 8) {
+        launch_maybe_dependent(dependent, down_grid, dim3(kThreads), 0, stream,
+                               moe_bank_down_fast_kernel<512>, idp, wp, hidden, down, shape,
+                               accumulate, pp);
+    } else if (down.nvfp4 && shape.intermediate == 256 && shape.top_k <= 8) {
+        launch_maybe_dependent(dependent, down_grid, dim3(kThreads), 0, stream,
+                               moe_bank_down_fast_kernel<256>, idp, wp, hidden, down, shape,
+                               accumulate, pp);
+    } else {
+        launch_maybe_dependent(dependent, down_grid, dim3(kThreads), 0, stream, moe_bank_down_kernel,
+                               idp, wp, hidden, down, shape, accumulate, pp);
+    }
 }
 
 void moe_partial_to_bf16_launch(const Tensor& partial, Tensor& y, cudaStream_t stream) {

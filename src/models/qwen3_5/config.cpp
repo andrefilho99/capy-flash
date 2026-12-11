@@ -457,6 +457,39 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             out.draft =
                 draft(companion(directory, options.speculative_component()).config, out.text);
         }
+        if (options.speculative == SpeculativeBackend::DFly2) {
+            const auto& cfg = companion(directory, "dfly2").config;
+            DFly2Config df;
+            df.attention = attention(cfg);
+            df.intermediate_size = dimension(cfg, "intermediate_size");
+            df.num_hidden_layers = dimension(cfg, "num_hidden_layers");
+            df.rms_norm_eps = positive_float(cfg, "rms_norm_eps");
+            const auto& rope = cfg.at("rope_parameters");
+            df.rope_theta = positive_float(rope, "rope_theta");
+            if (rope.contains("partial_rotary_factor")) {
+                df.partial_rotary_factor =
+                    positive_float(rope, "partial_rotary_factor");
+            }
+            const auto& dc = cfg.at("dfly2_config");
+            for (const auto& idx : dc.at("target_kv_layers")) {
+                df.target_kv_layers.push_back(integer(idx, "target_kv_layer", false));
+            }
+            if (df.target_kv_layers.size() != df.num_hidden_layers) {
+                throw ArtifactError("dfly2 target_kv_layers must match num_hidden_layers");
+            }
+            df.block_size = dimension(dc, "block_size");
+            df.mask_token_id = integer(dc.at("mask_token_id"), "mask_token_id", false);
+            df.hidden_correction_intermediate_size =
+                dimension(dc, "hidden_correction_intermediate_size");
+            df.hidden_correction_topk = dimension(dc, "hidden_correction_topk");
+            df.attentive_correction_max_slots = dimension(dc, "attentive_correction_max_slots");
+            df.mtp_fusion = dc.at("mtp_fusion").get<bool>();
+            df.enable_hidden_correction = dc.at("enable_hidden_correction").get<bool>();
+            df.attentive_correction = dc.at("attentive_correction").get<bool>();
+            df.attentive_correction_block_gated =
+                dc.at("attentive_correction_block_gated").get<bool>();
+            out.dfly2 = std::move(df);
+        }
         return out;
     } catch (const std::exception& error) {
         throw ArtifactError(std::string("Qwen3.5 config: ") + error.what());

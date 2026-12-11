@@ -143,9 +143,14 @@ ProgramImpl::PeerRuntime::PeerRuntime(DeviceContext& peer_device, const Sequence
         }
     }
     // A scoring Program decodes nothing: its round state has no decode frame.
-    if (static_cast<int>(io.ordinary.has_value()) + static_cast<int>(io.mtp_decode.has_value()) +
-            static_cast<int>(io.dflash_decode.has_value()) !=
-        (plan.inputs.causal_scoring ? 0 : 1)) {
+    const int active_frames = static_cast<int>(io.ordinary.has_value()) +
+                              static_cast<int>(io.mtp_decode.has_value()) +
+                              static_cast<int>(io.dflash_decode.has_value());
+    const bool valid_tp_frames =
+        plan.inputs.causal_scoring
+            ? active_frames == 0
+            : (active_frames == 1 || (io.dflash_decode.has_value() && io.ordinary.has_value() && !io.mtp_decode.has_value()));
+    if (!valid_tp_frames) {
         throw std::logic_error("tensor-parallel rank 1 needs exactly one of the ordinary, MTP and "
                                "DFlash decode frames");
     }
@@ -192,6 +197,8 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
                 : execution::dflash2_selector_rank(parameters) == 1
                     ? "split (16/4 attention heads, MLP halves per rank; selector on rank 1)"
                     : "split (16/4 attention heads, MLP halves per rank; selector on rank 0)";
+        } else if (speculative_backend == SpeculativeBackend::DFly2) {
+            tp_transport_status.drafter = "split (DFly2 KV-shared 8/1 attention heads, MLP halves per rank)";
         }
         {
             // cudaMalloc is neither stream-ordered nor capturable: rank 1's storage is allocated
@@ -301,12 +308,14 @@ void ProgramImpl::bind_tensor_parallel_execution() {
     // and all of the drafter's state (rings of its four KV heads, prefill and pending features).
     const bool split_drafter = speculative_backend == SpeculativeBackend::DFlash2 &&
                                execution::dflash2_drafter_split(*peer_parameters);
-    if (speculative_backend == SpeculativeBackend::DFlash2 &&
+    if ((speculative_backend == SpeculativeBackend::DFlash2 ||
+         speculative_backend == SpeculativeBackend::DFly2) &&
         (!peer->io.dflash_decode || !peer->replay_records ||
          peer->dflash.has_value() != split_drafter ||
          (peer->state_images->dflash_local() != nullptr) != split_drafter ||
-         execution::dflash2_drafter_split(parameters) != split_drafter)) {
-        throw std::logic_error("tensor-parallel rank 1 has no DFlash2 verification storage");
+         (speculative_backend == SpeculativeBackend::DFlash2 &&
+          execution::dflash2_drafter_split(parameters) != split_drafter))) {
+        throw std::logic_error("tensor-parallel rank 1 has no DFlash2/DFly2 verification storage");
     }
     if (split_drafter) {
         if (!peer->io.dflash_prefill) {

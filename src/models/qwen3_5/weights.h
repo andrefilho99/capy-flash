@@ -170,11 +170,30 @@ struct Qwen4MtpWeights {
 };
 
 // Handles refer to the frozen model's weight array. No artifact ID lookup is needed in execution.
+struct DFly2LayerWeights {
+    WeightId input_norm, post_attention_norm;
+    WeightId query, gate, key, value, query_norm, key_norm, output;
+    DenseWeights mlp;
+};
+
+struct DFly2Weights {
+    WeightId mask_embedding, final_norm;
+    WeightId mtp_enorm, mtp_hnorm, mtp_gate, mtp_eh_proj;
+    std::vector<DFly2LayerWeights> layers;
+    WeightId hc_hidden_norm, hc_embed_norm, hc_gate_proj, hc_up_proj, hc_down_proj;
+    WeightId hca_q_in, hca_q_norm, hca_o_proj;
+    WeightId hca_k_blk_proj, hca_v_blk_proj, hca_k_blk_norm;
+    WeightId hca_block_gate, hca_block_gate_bias, hca_block_rel_bias, hca_block_sink;
+    WeightId token_embedding, output_head;
+    WeightUseId output_head_use;
+};
+
 struct ModelWeights {
     TextWeights text;
     std::optional<VisionWeights> vision;
     std::optional<MtpWeights> mtp;
     std::optional<DraftWeights> draft;
+    std::optional<DFly2Weights> dfly2;
     std::optional<ProposalWeights> proposal;
     std::optional<Qwen4TextWeights> qwen4;
     std::optional<Qwen4MtpWeights> qwen4_mtp;

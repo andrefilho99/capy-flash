@@ -15,6 +15,10 @@
 #    define NINFER_CONTEXT_KV_MATERIALIZE_KV_HEADS 8
 #endif
 
+#ifndef NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN
+#define NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN 5120
+#endif
+
 namespace ninfer::ops::detail {
 namespace {
 constexpr int kLayers  = static_cast<int>(kContextKVMaterializeLayers);
@@ -94,9 +98,9 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
     constexpr int kColumnWarps  = ColumnWarps;
     constexpr int kWarps = Rows / 16 * kColumnWarps, kThreads = kWarps * 32;
     constexpr int kWarpColumns = Columns / kColumnWarps, kTokenMmas = kWarpColumns / 8;
-    constexpr int kKTiles = 5120 / kBlockK;
+    constexpr int kKTiles = NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN / kBlockK;
     static_assert((Rows == 64 || Rows == 128) && Columns % (8 * ColumnWarps) == 0);
-    static_assert(5120 % kBlockK == 0 && kThreads <= 1024);
+    static_assert(NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN % kBlockK == 0 && kThreads <= 1024);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int warp_row = warp / kColumnWarps, warp_col = warp % kColumnWarps;
     const int gid = lane >> 2, lid = lane & 3;
@@ -127,7 +131,7 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                                             hidden +
                                                 static_cast<std::int64_t>(context_column(
                                                     column_begin + column, width, max_count)) *
-                                                    5120 +
+                                                    NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN +
                                                 k_begin + k8 * 8);
                 } else {
                     cp_async_zfill<16, Cache::ca>(destination, hidden + k_begin + k8 * 8, 0);
@@ -143,12 +147,12 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                 const int chunk     = item - local_row * (kBlockK / 16);
                 cp_async<16, Cache::cg>(
                     &mainloop.codes[local_row][chunk * 16],
-                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * 5120 +
+                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN +
                         k_begin + chunk * 16);
             }
             for (int local_row = tid; local_row < kBlockRows; local_row += kThreads) {
                 const std::int64_t group =
-                    static_cast<std::int64_t>(row_begin + local_row) * (5120 / 32) + k_begin / 32;
+                    static_cast<std::int64_t>(row_begin + local_row) * (NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN / 32) + k_begin / 32;
                 cp_async<kBlockK / 32 * sizeof(std::uint16_t)>(
                     &mainloop.scales[local_row][0], weight_scales + group * sizeof(std::uint16_t));
             }
@@ -376,7 +380,7 @@ struct ContextPrefixColumns {
 template <int Columns, int KWarps = 8>
 using GroupedSchedule =
     Q8A16SlicedKMmaSchedule<Columns, KWarps, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
-                            Q8ActivationStage::ActiveOnly, 5120>;
+                            Q8ActivationStage::ActiveOnly, NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN>;
 
 template <int Columns, int KWarps = 8>
 __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
@@ -390,7 +394,7 @@ __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const MaterializeProjectionEpilogue epilogue{layer, positions, counts,    slots,     scratch, l,
                                                  width, batch,     min_count, max_count, value};
     q8_a16_sliced_k_mma<GroupedSchedule<Columns, KWarps>, true>(
-        Q8LinearOperands{x, codes, scales, kRows, 5120, max_count * batch, 5120},
+        Q8LinearOperands{x, codes, scales, kRows, NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN, max_count * batch, NINFER_CONTEXT_KV_MATERIALIZE_HIDDEN},
         LinearBf16Output{nullptr, 0}, epilogue, Q8SlicedKIdentityRows{}, 0,
         ContextPrefixColumns{width, max_count});
 }

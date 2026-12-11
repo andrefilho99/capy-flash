@@ -60,6 +60,8 @@ private:
                                       const std::string& component);
 void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& config,
                   const TextConfig& target);
+[[nodiscard]] DFly2Weights bind_dfly2(Bindings& bindings, const DFly2Config& config,
+                                      const TextConfig& target, const TextWeights& weights);
 // Qwen4Exp blocks, the output hyper-connection mixer and the MTP layer; the vocabulary
 // (token embedding, output head) binds through bind_text.
 [[nodiscard]] Qwen4TextWeights bind_qwen4_text(Bindings& bindings, const TextConfig& config);

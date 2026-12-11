@@ -3,7 +3,9 @@
 #include "core/device.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -64,6 +66,47 @@ void guard_first_token(Tensor& logits, Tensor& token, std::int32_t token_domain,
 std::uint64_t reasoning_eos_guard_replacements() noexcept {
     if (!guard_config().enabled) { return 0; }
     return *static_cast<volatile unsigned long long*>(replacement_counter());
+}
+
+namespace {
+
+float parse_env_temp(const char* name, float fallback) noexcept {
+    const char* env = std::getenv(name);
+    if (env == nullptr || *env == '\0') { return fallback; }
+    char* end = nullptr;
+    const float val = std::strtof(env, &end);
+    return (end != env && std::isfinite(val) && val >= 0.0F && val <= 2.0F) ? val : fallback;
+}
+
+} // namespace
+
+bool split_think_temp_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* t = std::getenv("NINFER_THINK_TEMPERATURE");
+        const char* a = std::getenv("NINFER_ANSWER_TEMPERATURE");
+        return t != nullptr && *t != '\0' && a != nullptr && *a != '\0';
+    }();
+    return enabled;
+}
+
+float split_think_temperature() noexcept {
+    static const float temp = parse_env_temp("NINFER_THINK_TEMPERATURE", 0.9F);
+    return temp;
+}
+
+float split_answer_temperature() noexcept {
+    static const float temp = parse_env_temp("NINFER_ANSWER_TEMPERATURE", 0.6F);
+    return temp;
+}
+
+bool generated_has_think_close(std::span<const TokenId> ledger,
+                               std::size_t scan_from) noexcept {
+    const auto& close = guard_config().think_close;
+    if (close.empty() || ledger.size() < close.size() || scan_from >= ledger.size()) {
+        return false;
+    }
+    const auto begin = ledger.begin() + static_cast<std::ptrdiff_t>(scan_from);
+    return std::search(begin, ledger.end(), close.begin(), close.end()) != ledger.end();
 }
 
 } // namespace ninfer::models::qwen3_5::execution

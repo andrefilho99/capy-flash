@@ -44,6 +44,10 @@ struct LoadOptions {
         return speculative == SpeculativeBackend::DFlash2;
     }
 
+    [[nodiscard]] bool dfly2() const noexcept {
+        return speculative == SpeculativeBackend::DFly2;
+    }
+
     [[nodiscard]] bool proposal_enabled() const noexcept {
         return purpose == EnginePurpose::Generation && speculative != SpeculativeBackend::None &&
                proposal_head == ProposalHead::Optimized;
@@ -57,6 +61,8 @@ struct LoadOptions {
             return "mtp";
         case SpeculativeBackend::DFlash2:
             return "dflash2";
+        case SpeculativeBackend::DFly2:
+            return "dfly2";
         case SpeculativeBackend::Auto: // both drafters' components (Inkling 2), no single one
             return {};
         }

@@ -1370,6 +1370,14 @@ void validate_target_options(const execution::Parameters& parameters,
             throw std::invalid_argument("DFlash2 draft window must be in [1,15]");
         }
         break;
+    case SpeculativeBackend::DFly2:
+        if (!parameters.dfly2) {
+            throw std::invalid_argument("DFly2 is not supported by this target");
+        }
+        if (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 5) {
+            throw std::invalid_argument("DFly2 draft window must be in [1,5]");
+        }
+        break;
     case SpeculativeBackend::Auto:
         throw std::invalid_argument("--spec auto is the Inkling 2 drafters' choice");
     }
@@ -1383,7 +1391,7 @@ void validate_target_options(const execution::Parameters& parameters,
     if (parameters.model.config().text.qwen4()) {
         // Qwen4Exp Text at one device or at tp 2, and MTP speculative decoding.
         const bool routed = parameters.model.config().text.qwen4_routed_experts();
-        if (options.tp == 2 && options.speculative.backend == SpeculativeBackend::Mtp && routed &&
+        if (options.tp == 2 && (options.speculative.backend == SpeculativeBackend::Mtp || options.speculative.backend == SpeculativeBackend::DFlash2 || options.speculative.backend == SpeculativeBackend::DFly2) && routed &&
             options.routed_experts.backend == RoutedExpertBackend::Mapped) {
             throw std::invalid_argument("Qwen4ExpForCausalLM: MTP at tp 2 runs with the offload or "
                                         "the resident expert backend");
@@ -1419,8 +1427,10 @@ void validate_target_options(const execution::Parameters& parameters,
         }
         // MTP only: DFlash has no Qwen4Exp drafter.
         if (options.speculative.backend != SpeculativeBackend::None &&
-            options.speculative.backend != SpeculativeBackend::Mtp) {
-            throw std::invalid_argument("Qwen4ExpForCausalLM: only MTP speculation is implemented");
+            options.speculative.backend != SpeculativeBackend::Mtp &&
+            options.speculative.backend != SpeculativeBackend::DFlash2 &&
+            options.speculative.backend != SpeculativeBackend::DFly2) {
+            throw std::invalid_argument("Qwen4ExpForCausalLM: only MTP or DFlash2 speculation is implemented");
         }
         if (options.speculative.backend == SpeculativeBackend::Mtp) {
             if (!parameters.qwen4_mtp) {
@@ -1717,7 +1727,7 @@ void apply_lossy_prefill(const LossyPrefillOptions& lossy) {
 // --draft-tokens.
 std::uint32_t verified_draft_window(const EngineOptions& options) {
     if ((options.speculative.prompt_lookup || options.speculative.adaptive_drafts != 0) &&
-        options.speculative.backend == SpeculativeBackend::Mtp &&
+        (options.speculative.backend == SpeculativeBackend::Mtp || options.speculative.backend == SpeculativeBackend::DFlash2) &&
         options.purpose != EnginePurpose::CausalScoring) {
         return std::max(options.speculative.draft_tokens, kMaximumMtpDraftTokens);
     }
@@ -1807,7 +1817,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
     if (!shortlist_path.empty()) {
         const auto& head = parameters.text.output_head.weight;
         if (!parameters.model.config().text.qwen4() ||
-            options.speculative.backend != SpeculativeBackend::Mtp) {
+            (options.speculative.backend != SpeculativeBackend::Mtp && options.speculative.backend != SpeculativeBackend::DFlash2 && options.speculative.backend != SpeculativeBackend::DFly2)) {
             throw std::invalid_argument("a draft shortlist needs Qwen4Exp with MTP");
         }
         if (!execution::draft_head_supported(head)) {

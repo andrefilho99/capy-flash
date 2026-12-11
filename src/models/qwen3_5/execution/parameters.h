@@ -119,6 +119,26 @@ struct DraftParameters {
     LinearParameters output_head;
 };
 
+struct DFly2LayerParameters {
+    Tensor input_norm, post_attention_norm;
+    LinearParameters query, gate, key, value, output;
+    Tensor query_norm, key_norm;
+    DenseParameters mlp;
+};
+
+struct DFly2Parameters {
+    Tensor mask_embedding, final_norm;
+    Tensor mtp_enorm, mtp_hnorm, mtp_gate;
+    LinearParameters mtp_eh_proj;
+    std::vector<DFly2LayerParameters> layers;
+    Tensor hc_hidden_norm, hc_embed_norm;
+    LinearParameters hc_gate_proj, hc_up_proj, hc_down_proj;
+    LinearParameters hca_q_in, hca_o_proj, hca_k_blk_proj, hca_v_blk_proj, hca_block_gate;
+    Tensor hca_q_norm, hca_k_blk_norm;
+    Tensor hca_block_gate_bias, hca_block_rel_bias, hca_block_sink;
+    LinearParameters output_head;
+};
+
 struct ProposalParameters {
     LinearParameters head; // This rank's rows: all of them, or a vocabulary block when split.
     std::optional<Tensor> token_ids; // Row -> token ID map; rank 0 only at tp 2.
@@ -305,6 +325,7 @@ public:
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
     std::optional<DraftParameters> draft;
+    std::optional<DFly2Parameters> dfly2;
     std::optional<ProposalParameters> proposal;
     // The Text forward's blocks and final norm for every architecture: Qwen4Exp binds its own, a
     // dense Qwen3.5 model its Qwen3.5 blocks without hyper-connections. Qwen4Exp at tp 2: this

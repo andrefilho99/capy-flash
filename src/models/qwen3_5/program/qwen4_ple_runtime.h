@@ -51,8 +51,11 @@ public:
     void begin_round();
     void queue_rows(std::uint32_t lane, std::uint32_t frontier, std::span<const TokenId> tokens,
                     std::size_t first_column);
+    void queue_dflash_window(std::uint32_t lane, std::uint32_t frontier, std::uint32_t count,
+                             std::size_t first_column);
     void stage_round(const ProgramImpl& program);
     void raise_staged() noexcept;
+    void raise_dflash_ready() noexcept;
     // Qwen4Exp speculative commit: advances each row's PLE convolution history by its committed
     // prefix of the verified window (the PLE half of the ReplaySSM fold).
     static void fold(ProgramImpl& program, std::span<const ops::GdnReplayFoldRow> rows);
@@ -67,6 +70,10 @@ public:
     // 1, and the round's queued gathers (prepared before the launch, run after it).
     std::optional<PinnedHostBuffer> staged_words;
     std::array<std::uint32_t*, 2> staged{};
+    std::optional<PinnedHostBuffer> dflash_ids_buffer;
+    std::int32_t* dflash_ids_host = nullptr;
+    std::uint32_t* dflash_ready   = nullptr;
+    bool dflash_round_pending     = false;
 
     struct Stage {
         std::uint32_t lane       = 0;

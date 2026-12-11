@@ -438,6 +438,9 @@ struct RequestControl {
     Lifecycle lifecycle = Lifecycle::Empty;
     PendingCandidate pending;
     ops::SamplingConfig sampling_host;
+    bool split_think_enabled = false;
+    mutable bool split_think_closed = false;
+    mutable std::uint32_t split_think_scan_from = 0;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
     // Bound of speculative_stats.accepted_lengths, reserved at install; 0 records nothing.
@@ -930,6 +933,7 @@ public:
     std::optional<execution::ForwardRuntime> forward_runtime_record;
     // The draft shortlist proposal head (ForwardRuntime::draft_head of rank 0), when planned.
     std::optional<execution::Qwen4DraftHead> qwen4_draft_head;
+    std::optional<DeviceBuffer> qwen4_peer_draft_ids;
     // tp 2: rank 1's runtime record (TpExecution::qwen4).
     std::optional<execution::ForwardRuntime> qwen4_peer_runtime_record;
 

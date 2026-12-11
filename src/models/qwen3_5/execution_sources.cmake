@@ -15,6 +15,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/reasoning_eos_guard.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/vision.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/draft.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/dfly2.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/visual_scatter.cpp"
 )
 include("${CMAKE_CURRENT_LIST_DIR}/execution/tp2/sources.cmake")

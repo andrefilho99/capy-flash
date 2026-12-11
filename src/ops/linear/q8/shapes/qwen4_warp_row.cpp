@@ -49,4 +49,50 @@ Q8Launch select_q8_qwen4_n2048_k512(std::int32_t tokens) {
     return select_q8_generic(tokens);
 }
 
+
+Q8Launch select_q8_qwen4_n2048_k1024(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r4_p4;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r4_p4_t8;
+    return select_q8_generic(tokens);
+}
+
+Q8Launch select_q8_qwen4_n2048_k3072(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r4_p12;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r4_p12_t8;
+    return select_q8_generic(tokens);
+}
+
+
+Q8Launch select_q8_n124160_k2048(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r4_p8;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r4_p8_t8;
+    if (tokens <= 48) return launch_q8_a16_mma_r64x16_t48_k128_a1;
+    if (tokens <= 64) return launch_q8_a16_mma_r64x32_t64_k128_a1;
+    return select_q8_generic(tokens);
+}
+
+Q8Launch select_q8_qwen4_n64_k2048(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r1_w4_p2;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r1_w4_p2_t8;
+    return select_q8_few_rows_wide_k(tokens);
+}
+
+Q8Launch select_q8_qwen4_n2048_k4096(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r2_w2_p8;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r2_w2_p8_t8;
+    return select_q8_generic(tokens);
+}
+
+Q8Launch select_q8_qwen4_n2048_k6144(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r2_w2_p12;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r2_w2_p12_t8;
+    return select_q8_generic(tokens);
+}
+
+Q8Launch select_q8_qwen4_n2048_k10240(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r1_w4_p10;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r1_w4_p10_t8;
+    return select_q8_generic(tokens);
+}
+
 } // namespace ninfer::ops::detail

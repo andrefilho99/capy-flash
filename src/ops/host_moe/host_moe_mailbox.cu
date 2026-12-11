@@ -716,6 +716,13 @@ void raise_host_flag(std::uint32_t* word) noexcept { store_release(word, 1); }
 
 void lower_host_flag(std::uint32_t* word) noexcept { store_release(word, 0); }
 
+void raise_device_flag(cudaStream_t stream, std::uint32_t* word) {
+    if (word == nullptr) throw std::invalid_argument("raise_device_flag: no word");
+    const auto s = reinterpret_cast<CUstream>(stream);
+    cu_check(cuStreamWriteValue32(s, device_word(word), 1, CU_STREAM_WRITE_VALUE_DEFAULT),
+             "raise device flag");
+}
+
 void select_device_share(cudaStream_t stream, std::int32_t tokens, std::int32_t top_k,
                          const std::int32_t* ids, const std::int32_t* slot_table,
                          std::int32_t experts, const HostMoeSplit& split,

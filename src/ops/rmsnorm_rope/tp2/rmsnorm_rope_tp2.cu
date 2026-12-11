@@ -19,18 +19,17 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr int kHeadDim    = 128;
-constexpr int kQueryHeads = 16;
-constexpr int kKeyHeads   = 4;
-constexpr int kQueryCtas  = kQueryHeads / 8;
+constexpr int kHeadDim = 128;
 
+template <int QueryHeads, int KeyHeads>
 __global__ __launch_bounds__(256) void rmsnorm_rope_d128_head_block_kernel(
     const std::int32_t* __restrict__ positions, const __nv_bfloat16* __restrict__ q_norm,
     const __nv_bfloat16* __restrict__ k_norm, __nv_bfloat16* __restrict__ q,
     __nv_bfloat16* __restrict__ k) {
-    constexpr int kPairs = 64;
-    const int token      = blockIdx.x;
-    const bool query     = blockIdx.y < kQueryCtas;
+    constexpr int kPairs     = 64;
+    constexpr int kQueryCtas = QueryHeads / 8;
+    const int token          = blockIdx.x;
+    const bool query         = blockIdx.y < kQueryCtas;
     const int head =
         (query ? static_cast<int>(blockIdx.y) * 8 : 0) + static_cast<int>(threadIdx.x) / 32;
     const int lane     = threadIdx.x % 32;
@@ -45,9 +44,9 @@ __global__ __launch_bounds__(256) void rmsnorm_rope_d128_head_block_kernel(
         weight_cache[pair] = weight[pair];
     }
     __syncthreads();
-    if (!query && head >= kKeyHeads) { return; }
+    if (!query && head >= KeyHeads) { return; }
     const std::int64_t base =
-        (static_cast<std::int64_t>(token) * (query ? kQueryHeads : kKeyHeads) + head) * kPairs;
+        (static_cast<std::int64_t>(token) * (query ? QueryHeads : KeyHeads) + head) * kPairs;
     const auto out    = detail::rmsnorm_rope_d128_head(data[base + lane], data[base + lane + 32],
                                                        weight_cache[lane], weight_cache[lane + 32],
                                                        cos_cache, sin_cache, lane);
@@ -74,8 +73,13 @@ void rmsnorm_rope_head_block(const Tensor& positions, const Tensor& q_norm_weigh
     if (width < 2 || width > 16 || batch < 1 || batch > 8) {
         throw std::invalid_argument("rmsnorm_rope_head_block: W must be 2..16 and B 1..8");
     }
-    require(q, DType::BF16, kHeadDim, kQueryHeads, width, batch, "q");
-    require(k, DType::BF16, kHeadDim, kKeyHeads, width, batch, "k");
+    const std::int32_t qh = q.ne[1];
+    const std::int32_t kh = k.ne[1];
+    if (!((qh == 16 && kh == 4) || (qh == 8 && kh == 1))) {
+        throw std::invalid_argument("rmsnorm_rope_head_block: unsupported head counts");
+    }
+    require(q, DType::BF16, kHeadDim, qh, width, batch, "q");
+    require(k, DType::BF16, kHeadDim, kh, width, batch, "k");
     require(q_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, "q norm weight");
     require(k_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, "k norm weight");
     require(positions, DType::I32, width, batch, 1, 1, "positions");
@@ -85,12 +89,21 @@ void rmsnorm_rope_head_block(const Tensor& positions, const Tensor& q_norm_weigh
         detail::overlaps(k, k_norm_weight)) {
         throw std::invalid_argument("rmsnorm_rope_head_block: mutable tensors overlap");
     }
-    const dim3 grid(static_cast<unsigned>(width * batch), kQueryCtas + 1);
-    rmsnorm_rope_d128_head_block_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const __nv_bfloat16*>(q_norm_weight.data),
-        static_cast<const __nv_bfloat16*>(k_norm_weight.data), static_cast<__nv_bfloat16*>(q.data),
-        static_cast<__nv_bfloat16*>(k.data));
+    const int q_ctas = qh / 8;
+    const dim3 grid(static_cast<unsigned>(width * batch), q_ctas + 1);
+    if (qh == 8) {
+        rmsnorm_rope_d128_head_block_kernel<8, 1><<<grid, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const __nv_bfloat16*>(q_norm_weight.data),
+            static_cast<const __nv_bfloat16*>(k_norm_weight.data), static_cast<__nv_bfloat16*>(q.data),
+            static_cast<__nv_bfloat16*>(k.data));
+    } else {
+        rmsnorm_rope_d128_head_block_kernel<16, 4><<<grid, 256, 0, stream>>>(
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const __nv_bfloat16*>(q_norm_weight.data),
+            static_cast<const __nv_bfloat16*>(k_norm_weight.data), static_cast<__nv_bfloat16*>(q.data),
+            static_cast<__nv_bfloat16*>(k.data));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

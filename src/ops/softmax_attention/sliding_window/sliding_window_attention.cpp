@@ -182,9 +182,13 @@ namespace {
 constexpr std::int32_t kBlockQHeads  = detail::kSlidingWindowHeadBlockQHeads;
 constexpr std::int32_t kBlockKVHeads = detail::kSlidingWindowHeadBlockKVHeads;
 
+bool valid_block_heads(std::int32_t qh, std::int32_t kvh) {
+    return (qh == kBlockQHeads && kvh == kBlockKVHeads) || (qh == 8 && kvh == 1);
+}
+
 void require_block_profile(AttentionHeadGeometry geometry, std::uint32_t window, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
-        geometry.query_heads != kBlockQHeads || geometry.kv_heads != kBlockKVHeads) {
+        !valid_block_heads(geometry.query_heads, geometry.kv_heads)) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
     if (!registered_window(window)) {
@@ -192,9 +196,9 @@ void require_block_profile(AttentionHeadGeometry geometry, std::uint32_t window,
     }
 }
 
-void validate_block_context(const CyclicKVCacheLayerView& context, std::uint32_t window,
-                            const char* op) {
-    if (context.num_kv_heads != kBlockKVHeads || context.head_dim != kHeadDim ||
+void validate_block_context(const CyclicKVCacheLayerView& context, std::int32_t expected_kv,
+                            std::uint32_t window, const char* op) {
+    if (context.num_kv_heads != expected_kv || context.head_dim != kHeadDim ||
         context.capacity != window || context.padded_capacity < context.capacity ||
         context.lane_capacity <= 0) {
         throw std::invalid_argument(std::string(op) + ": invalid cyclic context");
@@ -207,21 +211,22 @@ void validate_block_context(const CyclicKVCacheLayerView& context, std::uint32_t
     if (context.k.dtype != DType::BF16 || context.v.dtype != DType::FP16) {
         throw std::invalid_argument(std::string(op) + ": context K/V must be BF16/FP16");
     }
-    require_shape(context.k, kHeadDim, padded, kBlockKVHeads, context.lane_capacity, op,
+    require_shape(context.k, kHeadDim, padded, expected_kv, context.lane_capacity, op,
                   "context k");
-    require_shape(context.v, kHeadDim, padded, kBlockKVHeads, context.lane_capacity, op,
+    require_shape(context.v, kHeadDim, padded, expected_kv, context.lane_capacity, op,
                   "context v");
     require_contiguous_nonnull(context.k, op, "context k");
     require_contiguous_nonnull(context.v, op, "context v");
 }
 
 template <class Allocator>
-PartialWorkspace allocate_block_workspace(Allocator& workspace, std::int32_t tokens,
-                                          std::int32_t splits, std::int32_t batch_size) {
+PartialWorkspace allocate_block_workspace(Allocator& workspace, std::int32_t qh,
+                                          std::int32_t tokens, std::int32_t splits,
+                                          std::int32_t batch_size) {
     return {
-        workspace.alloc(DType::FP32, {kHeadDim, kBlockQHeads, tokens, splits * batch_size}),
-        workspace.alloc(DType::FP32, {kBlockQHeads, tokens, splits * batch_size}),
-        workspace.alloc(DType::FP32, {kBlockQHeads, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {kHeadDim, qh, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {qh, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {qh, tokens, splits * batch_size}),
     };
 }
 
@@ -245,7 +250,8 @@ std::size_t sliding_window_attention_head_block_workspace_capacity_bytes(
             detail::sliding_window_attention_resolve_plan(window, tokens, batch_size, envelope);
         if (plan.route == detail::SlidingWindowAttentionRoute::Direct) continue;
         WorkspaceLayoutBuilder layout;
-        (void)allocate_block_workspace(layout, tokens, plan.split_capacity, batch_size);
+        (void)allocate_block_workspace(layout, geometry.query_heads, tokens, plan.split_capacity,
+                                       batch_size);
         capacity = std::max(capacity, layout.peak_bytes(1));
     }
     return capacity;
@@ -271,18 +277,18 @@ void sliding_window_attention_head_block(const Tensor& q, const Tensor& query_k,
     if (tokens < 1 || tokens > 16 || batch < 1 || batch > 8) {
         throw std::invalid_argument(std::string(op) + ": T must be 1..16 and B 1..8");
     }
-    require_shape(q, kHeadDim, kBlockQHeads, tokens, batch, op, "q");
-    require_shape(query_k, kHeadDim, kBlockKVHeads, tokens, batch, op, "query k");
-    require_shape(query_v, kHeadDim, kBlockKVHeads, tokens, batch, op, "query v");
+    require_shape(q, kHeadDim, geometry.query_heads, tokens, batch, op, "q");
+    require_shape(query_k, kHeadDim, geometry.kv_heads, tokens, batch, op, "query k");
+    require_shape(query_v, kHeadDim, geometry.kv_heads, tokens, batch, op, "query v");
     require_shape(positions, tokens, batch, 1, 1, op, "positions");
     require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns");
     require_shape(lanes, batch, 1, 1, 1, op, "lanes");
-    require_shape(out, kHeadDim, kBlockQHeads, tokens, batch, op, "out");
+    require_shape(out, kHeadDim, geometry.query_heads, tokens, batch, op, "out");
     for (const Tensor* t : std::initializer_list<const Tensor*>{&q, &query_k, &query_v, &positions,
                                                                 &valid_columns, &lanes, &out}) {
         require_contiguous_nonnull(*t, op, "operand");
     }
-    validate_block_context(context, window, op);
+    validate_block_context(context, geometry.kv_heads, window, op);
     if (envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -296,7 +302,7 @@ void sliding_window_attention_head_block(const Tensor& q, const Tensor& query_k,
         detail::sliding_window_attention_resolve_plan(window, tokens, batch, envelope);
     PartialWorkspace partial{};
     if (plan.route == detail::SlidingWindowAttentionRoute::SplitKv) {
-        partial = allocate_block_workspace(workspace, tokens, plan.split_capacity, batch);
+        partial = allocate_block_workspace(workspace, geometry.query_heads, tokens, plan.split_capacity, batch);
     }
     detail::sliding_window_attention_head_block_launch(
         q, query_k, query_v, positions, valid_columns, lanes, scale, context, plan, partial.acc,

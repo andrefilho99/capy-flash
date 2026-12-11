@@ -144,10 +144,14 @@ template <class Allocator>
 DFlash2BranchRoots dflash2_branch(Allocator& allocator, const TextConfig& target,
                                   const DraftConfig& config, std::int32_t width,
                                   std::int32_t batch) {
-    return {allocator.alloc(DType::BF16, {dimension(target.hidden_size), width, batch}),
-            allocator.alloc(
-                DType::BF16,
-                {dimension(target.hidden_size / config.dflash2.conv_group_size), 2, width, batch})};
+    const std::int32_t groups = dimension(target.hidden_size / config.dflash2.conv_group_size);
+    const std::int32_t h      = dimension(target.hidden_size);
+    if (h != 5120) {
+        return {allocator.alloc(DType::BF16, {h, width, batch}),
+                allocator.alloc(DType::BF16, {4 * groups, width, batch})};
+    }
+    return {allocator.alloc(DType::BF16, {h, width, batch}),
+            allocator.alloc(DType::BF16, {groups, 2, width, batch})};
 }
 
 } // namespace ninfer::models::qwen3_5::execution::workspace

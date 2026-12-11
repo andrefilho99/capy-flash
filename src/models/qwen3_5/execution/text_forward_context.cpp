@@ -50,7 +50,6 @@
 #include <stdexcept>
 #include <string>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <future>

@@ -801,7 +801,12 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         return timing.finish();
     }
 
-    if (speculative_backend == SpeculativeBackend::None) {
+    const bool ordinary_pending =
+        speculative_backend == SpeculativeBackend::None ||
+        (!lanes.empty() && lanes[0] < max_concurrency &&
+         requests[lanes[0]].lifecycle == Lifecycle::Pending &&
+         requests[lanes[0]].pending.kind == PendingKind::Ordinary);
+    if (ordinary_pending) {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
             if (lane >= max_concurrency || requests[lane].lifecycle != Lifecycle::Pending ||
@@ -912,7 +917,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend. The
         // round wrote its licensed tokens at its own width (DFlashDecodeState::narrowed): a row
         // starts round_width tokens after the previous one, not the frame's full width.
-        if (speculative_backend == SpeculativeBackend::DFlash2) {
+        if (speculative_backend == SpeculativeBackend::DFlash2 ||
+            speculative_backend == SpeculativeBackend::DFly2) {
             const Tensor licensed = io.dflash_decode->narrowed(round_width - 1U).licensed_tokens;
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 if (cancelled[row] || !requests[lanes[row]].sampling_host.token_counts) {
@@ -941,7 +947,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 hidden                         = round_hidden(frame.target_hidden, batch);
                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);
                 destinations = frame.state_destination_slots.slice(0, 0, batch);
-            } else if (speculative_backend == SpeculativeBackend::DFlash2 && io.dflash_decode) {
+            } else if ((speculative_backend == SpeculativeBackend::DFlash2 ||
+                        speculative_backend == SpeculativeBackend::DFly2) &&
+                       io.dflash_decode) {
                 qwen3_5::DFlashDecodeState& frame = *io.dflash_decode;
                 selector_tensor                   = frame.proposal_extents.slice(0, 0, batch);
                 hidden                            = round_hidden(frame.target_hidden, batch);
@@ -960,20 +968,33 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             if (peer_retains_hidden()) {
                 // Rank 1's round verified the same columns into its own frame; it retains the
                 // same committed column of its own hidden in the same slots.
-                if (!peer->io.mtp_decode) {
-                    throw std::logic_error("tensor-parallel MTP commit has no rank 1 frame");
+                Tensor peer_selectors;
+                Tensor peer_target_hidden;
+                Tensor peer_selected;
+                Tensor peer_destinations;
+                if (speculative_backend == SpeculativeBackend::Mtp && peer->io.mtp_decode) {
+                    qwen3_5::MtpDecodeState& peer_frame = *peer->io.mtp_decode;
+                    peer_selectors     = peer_frame.current_extents.slice(0, 0, batch);
+                    peer_target_hidden = round_hidden(peer_frame.target_hidden, batch);
+                    peer_selected      = peer_frame.target_continuation_hidden.slice(1, 0, batch);
+                    peer_destinations  = peer_frame.state_destination_slots.slice(0, 0, batch);
+                } else if (speculative_backend == SpeculativeBackend::DFly2 &&
+                           peer->io.dflash_decode) {
+                    qwen3_5::DFlashDecodeState& peer_frame = *peer->io.dflash_decode;
+                    peer_selectors     = peer_frame.proposal_extents.slice(0, 0, batch);
+                    peer_target_hidden = round_hidden(peer_frame.target_hidden, batch);
+                    peer_selected      = peer_frame.target_continuation_hidden.slice(1, 0, batch);
+                    peer_destinations  = peer_frame.state_destination_slots.slice(0, 0, batch);
+                } else {
+                    throw std::logic_error("tensor-parallel speculative commit has no rank 1 frame");
                 }
-                qwen3_5::MtpDecodeState& peer_frame = *peer->io.mtp_decode;
-                Tensor peer_selectors               = peer_frame.current_extents.slice(0, 0, batch);
-                Tensor peer_selected = peer_frame.target_continuation_hidden.slice(1, 0, batch);
                 const ScopedCurrentDevice rank1(peer->device.device);
                 CUDA_CHECK(cudaMemcpyAsync(peer_selectors.data, hidden_selectors.data(),
                                            lanes.size() * sizeof(std::int32_t),
                                            cudaMemcpyHostToDevice, peer->device.stream));
-                ops::speculative_select_accepted_hidden(
-                    round_hidden(peer_frame.target_hidden, batch), peer_selectors, peer_selected,
-                    peer->device.stream);
-                ops::scatter(peer_selected, peer_frame.state_destination_slots.slice(0, 0, batch),
+                ops::speculative_select_accepted_hidden(peer_target_hidden, peer_selectors,
+                                                        peer_selected, peer->device.stream);
+                ops::scatter(peer_selected, peer_destinations,
                              peer->state_images->continuation_hidden_store(), peer->device.stream);
             }
         }

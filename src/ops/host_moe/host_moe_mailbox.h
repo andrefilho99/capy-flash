@@ -213,6 +213,7 @@ void stage_device_share(cudaStream_t stream, const std::int32_t* picks,
 void consume_host_flag(cudaStream_t stream, std::uint32_t* word);
 void raise_host_flag(std::uint32_t* word) noexcept;
 void lower_host_flag(std::uint32_t* word) noexcept;
+void raise_device_flag(cudaStream_t stream, std::uint32_t* word);
 
 class HostMoeMailbox {
 public:

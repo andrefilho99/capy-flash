@@ -1,4 +1,5 @@
 #include "ops/linear/q6/q6_dispatch.h"
+#include "ops/linear/q6/q6_launch.h"
 #include "ops/linear/q6/q6_shapes.h"
 #include <algorithm>
 #include <array>
@@ -19,8 +20,8 @@ constexpr std::array kShapes{
     ShapeEntry{124160, 2560, select_q6_n124160_k2560},
     // Qwen4Exp at hidden 2048 (Qwen4-35B-A3B): the output head and its tp 2 vocabulary half, on the
     // routes and T selection of the K = 2560 head and half.
-    ShapeEntry{248320, 2048, select_q6_n248320_k2560},
-    ShapeEntry{124160, 2048, select_q6_n124160_k2560},
+    ShapeEntry{248320, 2048, [](std::int32_t t) { return t >= 2 && t <= 6 ? launch_q6_a16_warp_row_k2048 : select_q6_n248320_k2560(t); }},
+    ShapeEntry{124160, 2048, [](std::int32_t t) { return t >= 2 && t <= 6 ? launch_q6_a16_warp_row_k2048 : select_q6_n124160_k2560(t); }},
 };
 } // namespace
 
@@ -31,12 +32,10 @@ constexpr std::array kShapes{
 constexpr std::array kDraftHeadK{2560, 2048};
 constexpr std::int32_t kDraftHeadMaxRows = 248320;
 
-Q6Launch select_q6_draft_head(std::int32_t t) {
-    if (t != 1) throw std::invalid_argument("q6 linear: draft-head row blocks run at T = 1 only");
-    // RTX 5070 Ti, cold L2, T = 1, K = 2560: 708 us for 248 072 rows = 701 GB/s, 317 us for
-    // 108 856, vs 999 us / 498 GB/s for the full head's T <= 2 route (simt_r8_t4, which the
-    // full-head shape keeps: plain decode output is unchanged).
-    return launch_q6_a16_gemv_r8_w1_g8_s4_cg;
+Q6Launch select_q6_draft_head(std::int32_t k, std::int32_t t) {
+    if (t == 1) return launch_q6_a16_gemv_r8_w1_g8_s4_cg;
+    if (k == 2048 && t >= 2 && t <= 6) return launch_q6_a16_warp_row_k2048;
+    return select_q6_n124160_k2560(t);
 }
 
 Q6Launch select_q6_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
@@ -46,7 +45,7 @@ Q6Launch select_q6_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     }
     if (std::find(kDraftHeadK.begin(), kDraftHeadK.end(), k) != kDraftHeadK.end() && n > 0 &&
         n < kDraftHeadMaxRows) {
-        return select_q6_draft_head(t);
+        return select_q6_draft_head(k, t);
     }
     throw std::invalid_argument("q6 linear: unsupported shape");
 }

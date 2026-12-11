@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 
 // The routed-expert MoE (docs/maintainer/qwen4-exp-model.md, Execution: MoE): the router, the
 // shared expert, the routed experts of the rank's backend into an FP32 partial, and the one BF16
@@ -165,7 +166,7 @@ void TextForward<Arena>::moe_combine(std::size_t layer, const RankTensors& x, Mo
                     taps->capture_exchange(layer_index, 1, b.partial[0], b.partial[1],
                                            c(0).first_position, s(0), s(1));
                 }
-                ops::allreduce_sum_f32(b.partial, staging, &y, *tp_.execution, *tp_.events);
+            ops::allreduce_sum_f32(b.partial, staging, &y, *tp_.execution, *tp_.events);
             }
             each([&](int r) { routed_experts(r, layer)->exchanged(layer_index, s(r)); });
         }

@@ -2323,7 +2323,8 @@ bool ProgramImpl::compose_pressure_candidate(
             }
             ++details.demand.reservation_credit.device.state_slots;
 
-            if (speculative_backend == SpeculativeBackend::DFlash2) {
+            if (speculative_backend == SpeculativeBackend::DFlash2 ||
+                speculative_backend == SpeculativeBackend::DFly2) {
                 const auto copy = std::find_if(
                     details.transfer_requirements.begin(), details.transfer_requirements.end(),
                     [](const runtime::ContextTransferRequirement& requirement) {

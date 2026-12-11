@@ -1,0 +1,10 @@
+#include "ops/context_kv_materialize/launch.h"
+#include "core/device.h"
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
+#include "ops/linear/q8/q8_sliced_k_launch.cuh"
+#include "ops/common/warp.cuh"
+#include "ops/common/dflash_rope.cuh"
+
+#include "ops/context_kv_materialize/tp2/materialize_h1_2048_names.h"
+#include "ops/context_kv_materialize/materialize.cu"

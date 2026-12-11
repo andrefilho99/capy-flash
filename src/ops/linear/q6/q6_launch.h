@@ -46,4 +46,7 @@ void launch_q6_a16_mma_r64_t128(const Tensor& x, const Weight& weight, Tensor& o
                                 cudaStream_t stream);
 void launch_q6_a16_mma_r64_t112(const Tensor& x, const Weight& weight, Tensor& out,
                                 cudaStream_t stream);
+void launch_q6_a16_warp_row_k2048(const Tensor& x, const Weight& weight, Tensor& out,
+                                  cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

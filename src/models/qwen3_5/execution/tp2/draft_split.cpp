@@ -2,6 +2,9 @@
 
 #include "core/device_scope.h"
 #include "models/qwen3_5/execution/tp2/workspace_split.h"
+#include "models/qwen3_5/execution/linear.h"
+#include "ninfer/ops/allreduce.h"
+#include "ninfer/ops/dflash2_draft.h"
 #include "ninfer/ops/tp2/linear_topk.h"
 
 #include <cuda_runtime.h>
@@ -19,6 +22,21 @@ std::size_t dflash2_candidates_split_workspace_bytes(const ProposalParameters& h
                                                      std::int32_t hidden, std::int32_t columns,
                                                      bool broadcast) {
     WorkspaceLayoutBuilder layout;
+    if (head.head.weight.n != 65536 || head.head.weight.k != 5120) {
+        if (broadcast) {
+            (void)layout.alloc(DType::BF16, {hidden, columns});
+            (void)layout.alloc(DType::BF16, {hidden, columns});
+        }
+        (void)layout.alloc(DType::FP32, {2, 16, columns, 2});
+        (void)layout.alloc(DType::FP32, {2, 16, columns, 2});
+        (void)layout.alloc(DType::BF16, {head.head.weight.n, columns});
+        const std::size_t lin_ws = ops::linear_workspace_capacity_bytes(
+            head.head.weight.qtype, head.head.weight.n, head.head.weight.k, head.head.policy,
+            columns, columns);
+        const std::size_t topk_ws = ops::vocab_top16_workspace_bytes(columns);
+        (void)layout.alloc_bytes(std::max(lin_ws, topk_ws));
+        return layout.peak_bytes(1);
+    }
     (void)workspace::tp_dflash2_candidates(layout, hidden, columns, broadcast);
     {
         auto scope = layout.scope();
@@ -36,9 +54,12 @@ void dflash2_candidates_split(const std::array<Tensor, 2>& hidden,
                               Tensor* peer_ids, Tensor* peer_scores) {
     const std::int32_t rows    = hidden[0].ne[0];
     const std::int32_t columns = hidden[0].ne[1];
+    const bool generic_head =
+        head[0] != nullptr && (head[0]->head.weight.n != 65536 || head[0]->head.weight.k != 5120);
     for (std::size_t r = 0; r < 2; ++r) {
-        if (head[r] == nullptr || !head[r]->split() || !head[r]->token_ids ||
-            head[r]->token_ids->ne[0] != head[r]->head.weight.n) {
+        if (head[r] == nullptr || !head[r]->split() ||
+            (!generic_head && (!head[r]->token_ids ||
+                               head[r]->token_ids->ne[0] != head[r]->head.weight.n))) {
             throw std::logic_error("tensor-parallel DFlash2 candidates need both head blocks");
         }
         if (hidden[r].dtype != DType::BF16 || hidden[r].ne[0] != rows ||
@@ -64,6 +85,43 @@ void dflash2_candidates_split(const std::array<Tensor, 2>& hidden,
         }
         ops::allreduce_sum(local_hidden, {roots[0].hidden_staging, roots[1].hidden_staging},
                            execution, events);
+    }
+    if (generic_head) {
+        std::array<Tensor, 2> pairs{
+            workspace[0]->alloc(DType::FP32, {2, 16, columns, 2}),
+            workspace[1]->alloc(DType::FP32, {2, 16, columns, 2}),
+        };
+        std::array<Tensor, 2> staging_f32{
+            workspace[0]->alloc(DType::FP32, {2, 16, columns, 2}),
+            workspace[1]->alloc(DType::FP32, {2, 16, columns, 2}),
+        };
+        {
+            const ScopedCurrentDevice restore;
+            for (int rank = 0; rank < 2; ++rank) {
+                const auto r               = static_cast<std::size_t>(rank);
+                const DeviceContext& owner = *execution.dev[r];
+                ScopedCurrentDevice::select(owner.device);
+                auto scope_r  = workspace[r]->scope();
+                Tensor logits = workspace[r]->alloc(DType::BF16, {head[r]->head.weight.n, columns});
+                project(local_hidden[r], head[r]->head, logits, *workspace[r], owner.stream);
+                CUDA_CHECK(cudaMemsetAsync(pairs[r].data, 0, pairs[r].bytes(), owner.stream));
+                ops::vocab_top16_slots(logits, rank * head[r]->head.weight.n, rank, pairs[r],
+                                       *workspace[r], owner.stream);
+            }
+        }
+        ops::allreduce_sum_f32(pairs, staging_f32, nullptr, execution, events);
+        if ((peer_ids == nullptr) != (peer_scores == nullptr)) {
+            throw std::invalid_argument(
+                "tensor-parallel DFlash2 candidates: rank 1 needs both ids and scores");
+        }
+        const ScopedCurrentDevice restore;
+        ScopedCurrentDevice::select(execution.dev[0]->device);
+        ops::vocab_top16_merge(pairs[0], ids, scores, execution.dev[0]->stream);
+        if (peer_ids != nullptr) {
+            ScopedCurrentDevice::select(execution.dev[1]->device);
+            ops::vocab_top16_merge(pairs[1], *peer_ids, *peer_scores, execution.dev[1]->stream);
+        }
+        return;
     }
     std::array<Tensor, 2> packed{roots[0].candidates, roots[1].candidates};
     {

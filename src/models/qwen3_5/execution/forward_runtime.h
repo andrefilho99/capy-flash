@@ -134,6 +134,8 @@ struct ForwardRuntime {
     // after the launch while the device runs the layers before the PLE layer. Every execution of
     // such a round (graph or eager) consumes one raise.
     std::uint32_t* decode_ple_staged = nullptr;
+    std::int32_t* dflash_ple_verify_ids = nullptr;
+    std::uint32_t* dflash_ple_ready     = nullptr;
     Qwen4Taps* taps                  = nullptr;
     Qwen4MoeProbe* moe_probe         = nullptr;
     // The MTP proposal head over a draft token shortlist (rank 0's at tp 2), null = the full

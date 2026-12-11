@@ -1,9 +1,11 @@
 #include <string_view>
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/execution/reasoning_eos_guard.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/graph_execution.h"
 #include "models/qwen3_5/execution/forward_runtime.h"
+#include "models/qwen3_5/execution/dfly2.h"
 #include "models/qwen3_5/execution/qwen4_tfdump.h"
 #include "core/nvtx.h"
 #include "core/device.h"
@@ -17,7 +19,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -281,6 +282,18 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
     // The first token is sampled with the lane's config: the script mask, if any; a constrained
     // request binds its own mask over it (bind_prefill_grammar_mask).
     request.sampling_host.mask = script_sampling_mask();
+    request.split_think_enabled = false;
+    request.split_think_closed  = false;
+    request.split_think_scan_from = 0;
+    if (execution::split_think_temp_enabled() && request.sampling_host.temperature > 0.0F) {
+        request.split_think_enabled = true;
+        const bool in_think = execution::reasoning_eos_guard_applies(materialization_ledger_);
+        request.split_think_closed = !in_think;
+        request.sampling_host.temperature = in_think ? execution::split_think_temperature()
+                                                     : execution::split_answer_temperature();
+        request.split_think_scan_from =
+            static_cast<std::uint32_t>(materialization_ledger_.size());
+    }
     request.speculative_stats  = SpeculativeStats{
          .backend               = speculative_backend,
          .enabled               = speculative_backend != SpeculativeBackend::None,
@@ -429,7 +442,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
     nvtx::ScopedRange round_range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
-    if (speculative_backend != SpeculativeBackend::None) {
+    if (speculative_backend != SpeculativeBackend::None &&
+        !(speculative_backend == SpeculativeBackend::DFlash2 && dflash_sizes != 0)) {
         throw std::logic_error("ordinary batch execution requires the ordinary backend");
     }
     require_round_membership(lanes, budgets, max_concurrency, "ordinary batch");
@@ -480,6 +494,20 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             ordinary_host_ingress->state_source_slots[row]      = selectors.source;
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
+            if (request.split_think_enabled) {
+                if (!request.split_think_closed) {
+                    if (execution::generated_has_think_close(sequence.ledger,
+                                                             request.split_think_scan_from)) {
+                        request.split_think_closed = true;
+                    } else if (sequence.ledger.size() > 8U) {
+                        request.split_think_scan_from =
+                            static_cast<std::uint32_t>(sequence.ledger.size() - 8U);
+                    }
+                }
+                if (request.split_think_closed) {
+                    ordinary_host_ingress->sampling[row].temperature = execution::split_answer_temperature();
+                }
+            }
             // Structured output: the row's mask, uploaded before the launch (D2).
             ordinary_host_ingress->sampling[row].mask = fill_grammar_mask(row, lanes[row], {});
             ensure_sequence_kv_mapped(sequence, frontier + 1, 0);
@@ -519,7 +547,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             // The n-gram rows are gathered on the stager thread while the device runs the layers
             // before the PLE layer.
             const bool ple_staging = qwen4_ple.gather && executable != nullptr && qwen4_ple.stager;
-            if (ple_staging) { qwen4_ple.stager->start(); }
+            if (ple_staging && (speculative_backend != SpeculativeBackend::DFly2 || executable != nullptr)) { qwen4_ple.stager->start(); }
             // The expert cache policy reads the round's routing while the device runs it.
             qwen4_routed.observe_window(*this);
             synchronize_devices();
@@ -813,6 +841,20 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             mtp_host_ingress->state_destination_slots[row] = selectors.destination;
             mtp_host_ingress->rope_deltas[row]             = sequence.rope_delta;
             mtp_host_ingress->sampling[row]                = request.sampling_host;
+            if (request.split_think_enabled) {
+                if (!request.split_think_closed) {
+                    if (execution::generated_has_think_close(sequence.ledger,
+                                                             request.split_think_scan_from)) {
+                        request.split_think_closed = true;
+                    } else if (sequence.ledger.size() > 8U) {
+                        request.split_think_scan_from =
+                            static_cast<std::uint32_t>(sequence.ledger.size() - 8U);
+                    }
+                }
+                if (request.split_think_closed) {
+                    mtp_host_ingress->sampling[row].temperature = execution::split_answer_temperature();
+                }
+            }
             ensure_sequence_kv_mapped(sequence, frontier + extent + 1,
                                       std::min(capacity, frontier + extent + draft_window));
             if (validation) {
@@ -995,8 +1037,10 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
     nvtx::ScopedRange round_range(nvtx::Name::DecodeDFlashRound, nvtx::Category::DFlash,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
-    if (speculative_backend != SpeculativeBackend::DFlash2 || !io.dflash_decode || !dflash) {
-        throw std::logic_error("DFlash batch execution requires the DFlash backend");
+    const bool is_dfly2 = speculative_backend == SpeculativeBackend::DFly2;
+    if ((speculative_backend != SpeculativeBackend::DFly2 && (speculative_backend != SpeculativeBackend::DFlash2 || !dflash)) ||
+        !io.dflash_decode) {
+        throw std::logic_error("DFlash/DFly2 batch execution requires its backend");
     }
     require_round_membership(lanes, budgets, max_concurrency, "DFlash batch");
 
@@ -1027,6 +1071,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         const int t  = lookup_policy->position_window(static_cast<int>(draft_window), widen_from);
         const auto k = static_cast<std::uint32_t>(std::max(t, 2) - 1);
         if (k == drafts || ((dflash_sizes >> k) & 1U) != 0) { drafts = k; }
+    } else if (dflash_sizes != 0 && lanes.size() >= 3U && dflash_base_drafts > 1U) {
+        drafts = 1U;
     }
     const std::uint32_t width = drafts + 1U;
     // Pending drafter context: a row's last round may have been wider than this one.
@@ -1043,8 +1089,9 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             text_kv_addresses->bound_row(sequence.kv->text) < 0 ||
             sequence.execution_frontier >= capacity ||
             sequence.text_kv_valid != sequence.execution_frontier ||
-            sequence.dflash_context_frontier > sequence.execution_frontier ||
-            sequence.execution_frontier - sequence.dflash_context_frontier > context_width ||
+            (speculative_backend != SpeculativeBackend::DFly2 &&
+             (sequence.dflash_context_frontier > sequence.execution_frontier ||
+              sequence.execution_frontier - sequence.dflash_context_frontier > context_width)) ||
             !ledger_at_decode_frontier(sequence)) {
             throw std::logic_error("DFlash batch row is not decode-ready");
         }
@@ -1082,6 +1129,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                        capacity, static_cast<std::uint64_t>(profile.max_execution_frontier) +
                                      drafts + 1ULL))};
         }
+        if (qwen4_ple.gather) { qwen4_ple.begin_round(); }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = active_sequence(lanes[row]);
@@ -1111,8 +1159,25 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->state_source_slots[row] = selectors.source;
             dflash_host_ingress->state_destination_slots[row] = selectors.destination;
             dflash_host_ingress->sampling[row]                = request.sampling_host;
+            if (request.split_think_enabled) {
+                if (!request.split_think_closed) {
+                    if (execution::generated_has_think_close(sequence.ledger,
+                                                             request.split_think_scan_from)) {
+                        request.split_think_closed = true;
+                    } else if (sequence.ledger.size() > 8U) {
+                        request.split_think_scan_from =
+                            static_cast<std::uint32_t>(sequence.ledger.size() - 8U);
+                    }
+                }
+                if (request.split_think_closed) {
+                    dflash_host_ingress->sampling[row].temperature = execution::split_answer_temperature();
+                }
+            }
             dflash_host_ingress->sampling[row].mask = fill_grammar_mask(row, lanes[row], {});
             ensure_sequence_kv_mapped(sequence, frontier + extent + 1U, 0U);
+            if (qwen4_ple.gather) {
+                qwen4_ple.queue_dflash_window(lanes[row], frontier, width, row * width);
+            }
         }
 
         // The replay records at the round's width, on both ranks.
@@ -1121,29 +1186,60 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             tp_round.emplace(*tp);
             tp_round->replay_records = &*peer->replay_records_at[width];
         }
-        execution::DFlashBatchContext schedule_state{
-            {device, parameters, work, state_images->linear(), &*replay_records_at[width], io,
-             prefill_hidden, prefill_chunk, proposal_head, tp_round ? &*tp_round : nullptr,
-             graph_peer_bridge(), forward_runtime()},
-            decoder->text_kv,
-            *dflash,
-            *io.dflash_decode,
-            *dflash_host_ingress,
-            *dflash_host_egress,
-            state_images->continuation_hidden_store(),
-            peer ? &*peer->io.dflash_decode : nullptr,
-            peer ? &peer->state_images->continuation_hidden_store() : nullptr};
 
         mark_workspace_usage(workspace_plan.dflash_round);
         dflash_round_drafts = drafts;
-        execution::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                       drafts, envelopes, target_envelope, executable);
+        if (is_dfly2) {
+            std::optional<execution::ExecutionCore> peer_core;
+            if (peer && tp_round) {
+                peer_core.emplace(execution::ExecutionCore{
+                    peer->device, *peer_parameters, peer->work, peer->state_images->linear(),
+                    &*peer->replay_records_at[width], peer->io, peer->prefill_hidden,
+                    prefill_chunk, proposal_head});
+            }
+            execution::DFly2BatchContext dfly_state{
+                {device, parameters, work, state_images->linear(), &*replay_records_at[width], io,
+                 prefill_hidden, prefill_chunk, proposal_head, tp_round ? &*tp_round : nullptr,
+                 graph_peer_bridge(), forward_runtime()},
+                decoder->text_kv,
+                *io.dflash_decode,
+                *dflash_host_ingress,
+                *dflash_host_egress,
+                state_images->continuation_hidden_store(),
+                peer_core ? &*peer_core : nullptr,
+                peer ? &*peer->io.dflash_decode : nullptr,
+                peer ? &peer->state_images->continuation_hidden_store() : nullptr,
+                peer ? &peer->decoder->text_kv : nullptr,
+                [&] {
+                    if (executable == nullptr && qwen4_ple.gather && qwen4_ple.stager) { qwen4_ple.stager->start(); }
+                }};
+            execution::dfly2_decode_batch(dfly_state, static_cast<std::int32_t>(lanes.size()),
+                                          drafts, target_envelope, executable);
+        } else {
+            execution::DFlashBatchContext schedule_state{
+                {device, parameters, work, state_images->linear(), &*replay_records_at[width], io,
+                 prefill_hidden, prefill_chunk, proposal_head, tp_round ? &*tp_round : nullptr,
+                 graph_peer_bridge(), forward_runtime()},
+                decoder->text_kv,
+                *dflash,
+                *io.dflash_decode,
+                *dflash_host_ingress,
+                *dflash_host_egress,
+                state_images->continuation_hidden_store(),
+                peer ? &*peer->io.dflash_decode : nullptr,
+                peer ? &peer->state_images->continuation_hidden_store() : nullptr};
+            execution::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
+                                           drafts, envelopes, target_envelope, executable);
+        }
         submit_range.reset();
         timing.begin_wait();
         {
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeDFlashWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
+            const bool ple_staging = qwen4_ple.gather && qwen4_ple.stager;
+            if (ple_staging && (!is_dfly2 || executable != nullptr)) { qwen4_ple.stager->start(); }
             synchronize_devices();
+            if (ple_staging) { qwen4_ple.stager->finish(); }
         }
         timing.end_wait();
 
@@ -1201,7 +1297,10 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         try {
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeDFlashWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
+            qwen4_ple.raise_dflash_ready();
+            qwen4_ple.raise_staged();
             synchronize_devices();
+            if (qwen4_ple.stager) { qwen4_ple.stager->finish(); }
         } catch (...) {}
         timing.end_wait();
         clear_execution_failure_lanes(lanes);
@@ -1218,6 +1317,19 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         return decode_mtp_batch(lanes, budgets, failed_timing);
+    }
+    if (dflash_sizes != 0) {
+        if (lanes.size() >= 5U) {
+            return decode_ordinary_batch(lanes, budgets, failed_timing);
+        }
+        const std::uint32_t context_width = draft_window + 1U;
+        for (std::uint32_t lane : lanes) {
+            const SequenceState& seq = active_sequence(lane);
+            if (seq.execution_frontier < seq.dflash_context_frontier ||
+                seq.execution_frontier - seq.dflash_context_frontier > context_width) {
+                return decode_ordinary_batch(lanes, budgets, failed_timing);
+            }
+        }
     }
     return decode_dflash_batch(lanes, budgets, failed_timing);
 }

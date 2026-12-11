@@ -178,9 +178,13 @@ SingleProjectionWeight prepare_attn_input_proj_weights(const WeightInput& query,
     // Two-device shard of the DFlash2 drafter: one rank's 16 query and 4 KV heads.
     const bool shard = q == std::vector<std::uint64_t>{2048, 5120} &&
                        matrix(key) == std::vector<std::uint64_t>{512, 5120};
-    require((q == std::vector<std::uint64_t>{4096, 5120} &&
-                 matrix(key) == std::vector<std::uint64_t>{1024, 5120} ||
-             shard) &&
+    const bool qwen4_shard = q == std::vector<std::uint64_t>{1024, 2048} &&
+                             matrix(key) == std::vector<std::uint64_t>{128, 2048};
+    const bool qwen4_full = q == std::vector<std::uint64_t>{2048, 2048} &&
+                            matrix(key) == std::vector<std::uint64_t>{256, 2048};
+    require(((q == std::vector<std::uint64_t>{4096, 5120} &&
+              matrix(key) == std::vector<std::uint64_t>{1024, 5120}) ||
+             shard || qwen4_shard || qwen4_full) &&
                 matrix(value) == matrix(key),
             "QKV input projection: unsupported logical geometry");
     const std::array inputs{query, key, value};

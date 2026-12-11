@@ -134,7 +134,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                                            kCausalScoreTile * sizeof(float))
                                                      : std::nullopt),
       ordinary_host(
-          !plan.inputs.causal_scoring && plan.inputs.speculative_backend == SpeculativeBackend::None
+          !plan.inputs.causal_scoring && (plan.inputs.speculative_backend == SpeculativeBackend::None || plan.inputs.speculative_backend == SpeculativeBackend::DFlash2 || plan.inputs.speculative_backend == SpeculativeBackend::DFly2)
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
@@ -142,7 +142,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                    ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::MtpDecodeIngress) +
                                                           sizeof(qwen3_5::MtpDecodeEgress))
                    : std::nullopt),
-      dflash_host(plan.inputs.speculative_backend == SpeculativeBackend::DFlash2
+      dflash_host(plan.inputs.speculative_backend == SpeculativeBackend::DFlash2 || plan.inputs.speculative_backend == SpeculativeBackend::DFly2
                       ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::DFlashDecodeIngress) +
                                                              sizeof(qwen3_5::DFlashDecodeEgress) +
                                                              sizeof(qwen3_5::DFlashPrefillIngress))
@@ -292,7 +292,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
     }
     mtp_low_drafts = adaptive_enabled ? mtp_base_width - 1U : mtp_drafts;
-    if (speculative_backend == SpeculativeBackend::DFlash2) {
+    if (speculative_backend == SpeculativeBackend::DFlash2 || speculative_backend == SpeculativeBackend::DFly2) {
         // Every batch size drafts --draft-tokens (dflash_graphs); with --adaptive-draft N a one-row
         // round may draft any count of dflash_sizes up to N, each in its own one-row graphs.
         dflash_base_drafts =
@@ -378,13 +378,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         throw std::logic_error("MTP decode frame does not match the sequence plan");
     }
     if (io.ordinary.has_value() !=
-        (!causal_scoring && speculative_backend == SpeculativeBackend::None)) {
+        (!causal_scoring && (speculative_backend == SpeculativeBackend::None || speculative_backend == SpeculativeBackend::DFlash2 || speculative_backend == SpeculativeBackend::DFly2))) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.dflash_prefill.has_value() != (speculative_backend == SpeculativeBackend::DFlash2)) {
         throw std::logic_error("DFlash prefill scratch does not match the sequence plan");
     }
-    if (io.dflash_decode.has_value() != (speculative_backend == SpeculativeBackend::DFlash2)) {
+    if (io.dflash_decode.has_value() != (speculative_backend == SpeculativeBackend::DFlash2 || speculative_backend == SpeculativeBackend::DFly2)) {
         throw std::logic_error("DFlash decode frame does not match the sequence plan");
     }
     prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
@@ -572,6 +572,12 @@ void ProgramImpl::construct_qwen4(const SequencePlanImpl& plan, DeviceSpan backi
         draft.peer_rows   = half;
         draft.peer        = execution::draft_rows_weight(peer_head, peer->qwen4_draft_planes, half);
         draft.token_ids   = static_cast<const std::int32_t*>(device_ids.data);
+        {
+            const ScopedCurrentDevice rank1(peer->device.device);
+            qwen4_peer_draft_ids.emplace(device_ids.bytes());
+            qwen4_peer_draft_ids->copy_from_host(ids.data(), device_ids.bytes());
+            draft.peer_token_ids = static_cast<const std::int32_t*>(qwen4_peer_draft_ids->p);
+        }
         qwen4_draft_head  = draft;
         runtime.draft_head = &*qwen4_draft_head;
     } else if (q.draft_ids) {

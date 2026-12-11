@@ -11,6 +11,7 @@ namespace ninfer::product {
 [[nodiscard]] inline SpeculativeBackend parse_speculative_backend(std::string_view value) {
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
+    if (value == "dfly2") { return SpeculativeBackend::DFly2; }
     if (value == "auto") { return SpeculativeBackend::Auto; }
     if (value == "off" || value == "none") { return SpeculativeBackend::None; }
     throw std::invalid_argument("invalid speculative backend: " + std::string(value));
@@ -33,6 +34,8 @@ inline void set_speculative_backend(SpeculativeOptions& options, std::string_vie
         return "mtp";
     case SpeculativeBackend::DFlash2:
         return "dflash2";
+    case SpeculativeBackend::DFly2:
+        return "dfly2";
     case SpeculativeBackend::Auto:
         return "auto";
     }
@@ -59,6 +62,20 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         }
         if (options.adaptive_drafts > 7) {
             throw std::invalid_argument("--adaptive-draft takes 1..7 drafts");
+        }
+        if (options.adaptive_drafts != 0 && options.adaptive_drafts < options.draft_tokens) {
+            throw std::invalid_argument("--adaptive-draft must be at least --draft-tokens");
+        }
+        return;
+    case SpeculativeBackend::DFly2:
+        if (options.draft_tokens == 0 || options.draft_tokens > 5) {
+            throw std::invalid_argument("--spec dfly2 requires --draft-tokens in [1,5]");
+        }
+        if (options.prompt_lookup) {
+            throw std::invalid_argument("--prompt-lookup requires --spec mtp");
+        }
+        if (options.adaptive_drafts > 5) {
+            throw std::invalid_argument("--adaptive-draft with --spec dfly2 takes 1..5 drafts");
         }
         if (options.adaptive_drafts != 0 && options.adaptive_drafts < options.draft_tokens) {
             throw std::invalid_argument("--adaptive-draft must be at least --draft-tokens");

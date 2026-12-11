@@ -60,9 +60,6 @@ void TextForward<Arena>::run(const RankTensors& ids, const RankTensors* ple_embe
         run_plain(ids, wide_out, visual);
         return;
     }
-    if (feature_tap_ != nullptr) {
-        throw std::invalid_argument("drafter feature taps need the plain residual");
-    }
     const std::int32_t T = columns();
     auto scope           = scopes();
     HcStreams st;
@@ -73,6 +70,9 @@ void TextForward<Arena>::run(const RankTensors& ids, const RankTensors* ple_embe
         if (moe_ffn()) { st.staging_fp32 = alloc(DType::FP32, {hidden(), T}); }
     }
     st.mixed     = alloc(DType::BF16, {hidden(), T});
+    if constexpr (kExecute) {
+        if (feature_tap_ != nullptr) { feature_tap_->begin(st.mixed); }
+    }
     st.y[0]      = alloc(DType::BF16, {hidden(), T});
     st.y[1]      = alloc(DType::BF16, {hidden(), T});
     st.inject[0] = alloc(DType::FP32, {streams(), T});
@@ -127,6 +127,9 @@ void TextForward<Arena>::hc_block(std::size_t layer, const RankTensors* ple_embe
         ple(layer, *ple_embedding, st.wide);
     }
     hc_mix(st, &Qwen4BlockParameters::attention_hc, layer);
+    if constexpr (kExecute) {
+        if (feature_tap_ != nullptr) { feature_tap_->capture_layer(static_cast<int>(layer), st.mixed); }
+    }
     const std::size_t hc_prefetch = hc_exchange_prefetch();
     if (hc_prefetch != 0) { hc_stage_prefetch(hc_ffn_hint(layer, hc_prefetch)); }
     // The mixer's output projection is its last work; a sliced one (tp 2 prompt chunk) runs the

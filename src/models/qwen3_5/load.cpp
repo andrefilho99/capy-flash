@@ -65,10 +65,7 @@ void validate_tensor_parallel(const LoadOptions& options) {
     // The full output head is split by vocabulary rows and the DFlash2 candidate ranking has a
     // vocabulary-split form only for the optimized head (ops::linear_topk_split): the drafter
     // proposes through it.
-    if (options.tp > 1 && options.dflash2() && !options.proposal_enabled()) {
-        throw std::invalid_argument(
-            "tensor-parallel DFlash2 requires the optimized proposal head (--lm-head-draft)");
-    }
+    // Full output head is supported on Qwen4Exp via vocab_top16_slots + allreduce_sum_f32.
 }
 
 // The expert layer of a Qwen4Exp routed-expert parameter name: Text block i is layer i, MTP block
@@ -145,8 +142,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->weights.vision = loading::bind_vision(bindings, *out->config.vision, text);
     }
     if (text.qwen4()) {
-        if (out->config.draft || options.proposal_enabled()) {
-            throw artifact::ArtifactError("Qwen4Exp supports MTP speculation only");
+        if (options.proposal_enabled()) {
+            throw artifact::ArtifactError("Qwen4Exp supports MTP or LM-head DFlash2 speculation only");
         }
         out->weights.qwen4 = loading::bind_qwen4_text(bindings, text);
         if (out->config.mtp) { out->weights.qwen4_mtp = loading::bind_qwen4_mtp(bindings, text); }
@@ -157,6 +154,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->weights.draft =
             loading::bind_draft(bindings, *out->config.draft, text, out->weights.text,
                                 std::string(options.speculative_component()));
+    }
+    if (out->config.dfly2) {
+        out->weights.dfly2 =
+            loading::bind_dfly2(bindings, *out->config.dfly2, text, out->weights.text);
     }
     if (options.proposal_enabled()) {
         const auto& proposal = reader.directory().component("text").proposal;
@@ -183,9 +184,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
     }
     if (out->weights.draft) {
-        out->weights.draft->output_head_use =
-            bindings.use(out->weights.draft->output_head,
-                         std::string(options.speculative_component()) + "/final_hidden");
+        const bool shared_head =
+            out->weights.draft->output_head.index == out->weights.text.output_head.index;
+        out->weights.draft->output_head_use = bindings.use(
+            out->weights.draft->output_head,
+            shared_head ? std::string("text/final_hidden")
+                        : std::string(options.speculative_component()) + "/final_hidden");
+    }
+    if (out->weights.dfly2) {
+        out->weights.dfly2->output_head_use =
+            bindings.use(out->weights.dfly2->output_head, "text/final_hidden");
     }
     loading::install_shard_resolver(binder, bindings.weights, out->config, options);
     out->pending                                 = std::move(bindings.weights);

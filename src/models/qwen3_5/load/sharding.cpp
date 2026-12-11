@@ -408,7 +408,23 @@ LogicalShard shard_rule(std::string_view name, const artifact::Shape& shape, con
     if (in_component(name, "vision")) {
         return whole(ShardAxis::SingleDevice, options.vision_rank);
     }
-    if (config.text.qwen4()) { return qwen4_shard(name, shape, config, options); }
+    if (config.text.qwen4() && !name.starts_with("dflash2/") && !name.starts_with("dfly2/")) { return qwen4_shard(name, shape, config, options); }
+    if (in_component(name, "dfly2")) {
+        const auto suffix = [&](std::string_view p) { return name.ends_with(p); };
+        if (suffix("/attention/query") || suffix("/attention/gate") || suffix("/attention/key") ||
+            suffix("/attention/value") || suffix("/mlp/gate") || suffix("/mlp/up") ||
+            suffix("/q_in") || suffix("/k_blk_proj") || suffix("/v_blk_proj") ||
+            suffix("/block_gate") || suffix("/block_gate_bias") || suffix("/block_rel_bias") ||
+            suffix("/block_sink")) {
+            const auto rows = leading(name, shape);
+            return even(name, ShardAxis::Rows, rows, rows, tp);
+        }
+        if (suffix("/attention/output") || suffix("/mlp/down") || suffix("/o_proj")) {
+            const auto cols = trailing(name, shape);
+            return even(name, ShardAxis::Columns, cols, cols, tp);
+        }
+        return whole(ShardAxis::Replicated);
+    }
     if ((name == "proposal/head" && split_proposal_head(shape, config, options)) ||
         (name == "proposal/token_ids" && split_proposal_token_ids(shape, config, options))) {
         const auto rows = leading(name, shape);

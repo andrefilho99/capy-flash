@@ -251,6 +251,48 @@ public:
         return {tensor(w.base_kernel), linear(w.kernel_projection)};
     }
 
+    DFly2Parameters dfly2(const DFly2Weights& w) const {
+        DFly2Parameters out;
+        out.mask_embedding = tensor(w.mask_embedding);
+        out.final_norm     = tensor(w.final_norm);
+        out.mtp_enorm      = tensor(w.mtp_enorm);
+        out.mtp_hnorm      = tensor(w.mtp_hnorm);
+        out.mtp_gate       = tensor(w.mtp_gate);
+        out.mtp_eh_proj    = linear(w.mtp_eh_proj);
+        out.output_head    = linear(w.output_head_use);
+        out.layers.reserve(w.layers.size());
+        for (const auto& l : w.layers) {
+            DFly2LayerParameters r;
+            r.input_norm          = tensor(l.input_norm);
+            r.post_attention_norm = tensor(l.post_attention_norm);
+            r.query               = linear(l.query);
+            r.gate                = linear(l.gate);
+            r.key                 = linear(l.key);
+            r.value               = linear(l.value);
+            r.query_norm          = tensor(l.query_norm);
+            r.key_norm            = tensor(l.key_norm);
+            r.output              = linear(l.output);
+            r.mlp                 = dense(l.mlp);
+            out.layers.push_back(std::move(r));
+        }
+        out.hc_hidden_norm      = tensor(w.hc_hidden_norm);
+        out.hc_embed_norm       = tensor(w.hc_embed_norm);
+        out.hc_gate_proj        = linear(w.hc_gate_proj);
+        out.hc_up_proj          = linear(w.hc_up_proj);
+        out.hc_down_proj        = linear(w.hc_down_proj);
+        out.hca_q_in            = linear(w.hca_q_in);
+        out.hca_q_norm          = tensor(w.hca_q_norm);
+        out.hca_o_proj          = linear(w.hca_o_proj);
+        out.hca_k_blk_proj      = linear(w.hca_k_blk_proj);
+        out.hca_v_blk_proj      = linear(w.hca_v_blk_proj);
+        out.hca_k_blk_norm      = tensor(w.hca_k_blk_norm);
+        out.hca_block_gate      = linear(w.hca_block_gate);
+        out.hca_block_gate_bias = tensor(w.hca_block_gate_bias);
+        out.hca_block_rel_bias  = tensor(w.hca_block_rel_bias);
+        out.hca_block_sink      = tensor(w.hca_block_sink);
+        return out;
+    }
+
     DraftParameters draft(const DraftWeights& w) const {
         DraftParameters out;
         out.feature_projection = linear(w.feature_projection);
@@ -815,6 +857,15 @@ Parameters::Parameters(const Model& source, int rank) : model(source), device(ra
         if (w.vision && prepare.resident(w.vision->patch_embedding)) {
             vision = with_context("vision", [&] { return prepare.vision(*w.vision); });
         }
+        if (w.draft && prepare.resident(w.draft->feature_projection)) {
+            draft = with_context(std::string(model.options().speculative_component()),
+                                 [&] { return prepare.draft(*w.draft); });
+            proposal = ProposalParameters{draft->output_head, std::nullopt,
+                                          model.config().text.vocab_size};
+        }
+        if (w.dfly2 && prepare.resident(w.dfly2->mtp_eh_proj)) {
+            dfly2 = with_context("dfly2", [&] { return prepare.dfly2(*w.dfly2); });
+        }
         return;
     }
     text.token_embedding = native_weight(prepare.weight(w.text.token_embedding).view);
@@ -839,6 +890,9 @@ Parameters::Parameters(const Model& source, int rank) : model(source), device(ra
     if (w.draft && prepare.resident(w.draft->feature_projection)) {
         draft = with_context(std::string(model.options().speculative_component()),
                              [&] { return prepare.draft(*w.draft); });
+    }
+    if (w.dfly2 && prepare.resident(w.dfly2->mtp_eh_proj)) {
+        dfly2 = with_context("dfly2", [&] { return prepare.dfly2(*w.dfly2); });
     }
     if (w.proposal && prepare.resident(w.proposal->head)) {
         proposal =

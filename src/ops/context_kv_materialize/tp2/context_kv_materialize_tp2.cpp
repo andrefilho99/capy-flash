@@ -22,6 +22,11 @@ void context_kv_materialize_h4_launch(
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
     ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
     const Tensor& key_scratch, cudaStream_t stream);
+void context_kv_materialize_h1_2048_launch(
+    const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
+    const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
+    ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
+    const Tensor& key_scratch, cudaStream_t stream);
 } // namespace detail
 
 namespace {
@@ -46,18 +51,19 @@ void require_tensor(const Tensor& tensor, DType dtype, std::int32_t n0, std::int
     }
 }
 
-void require_weight(const Weight& weight, const char* name) {
-    constexpr std::uint64_t kCodeBytes =
-        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(kHidden);
-    constexpr std::uint64_t kScaleBytes =
-        static_cast<std::uint64_t>(kKVSize) * static_cast<std::uint64_t>(kHidden / 32) * 2U;
+void require_weight(const Weight& weight, std::int32_t hidden, std::int32_t kv_size,
+                    const char* name) {
+    const std::uint64_t code_bytes =
+        static_cast<std::uint64_t>(kv_size) * static_cast<std::uint64_t>(hidden);
+    const std::uint64_t scale_bytes =
+        static_cast<std::uint64_t>(kv_size) * static_cast<std::uint64_t>(hidden / 32) * 2U;
     if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.group_size != 32 ||
-        weight.ndim != 2 || weight.n != kKVSize || weight.k != kHidden ||
-        weight.shape[0] != kKVSize || weight.shape[1] != kHidden ||
-        weight.padded_shape[0] != kKVSize || weight.padded_shape[1] != kHidden ||
+        weight.ndim != 2 || weight.n != kv_size || weight.k != hidden ||
+        weight.shape[0] != kv_size || weight.shape[1] != hidden ||
+        weight.padded_shape[0] != kv_size || weight.padded_shape[1] != hidden ||
         weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
-        weight.payload_bytes < kCodeBytes + kScaleBytes || !aligned_to(weight.qdata, 16) ||
+        weight.payload_bytes < code_bytes + scale_bytes || !aligned_to(weight.qdata, 16) ||
         !aligned_to(weight.scales, 4)) {
         throw std::invalid_argument(std::string(kOp) + ": invalid " + name);
     }
@@ -85,16 +91,16 @@ Tensor allocate_key_scratch(Allocator& allocator, std::int32_t columns) {
         DType::FP32, {kKVSize, columns, static_cast<std::int32_t>(kContextKVMaterializeLayers)});
 }
 
-void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded,
-                    std::int32_t lane_capacity) {
+void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t kv_heads,
+                    std::int32_t padded, std::int32_t lane_capacity) {
     if (cache.capacity != kCapacity ||
         cache.padded_capacity != static_cast<std::uint32_t>(padded) ||
-        cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim ||
+        cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim ||
         cache.lane_capacity != lane_capacity || padded < kCapacity || lane_capacity <= 0) {
         throw std::invalid_argument(std::string(kOp) + ": invalid cyclic cache geometry");
     }
-    require_tensor(cache.k, DType::BF16, kHeadDim, padded, kKVHeads, lane_capacity, 16, "cache K");
-    require_tensor(cache.v, DType::FP16, kHeadDim, padded, kKVHeads, lane_capacity, 16, "cache V");
+    require_tensor(cache.k, DType::BF16, kHeadDim, padded, kv_heads, lane_capacity, 16, "cache K");
+    require_tensor(cache.v, DType::FP16, kHeadDim, padded, kv_heads, lane_capacity, 16, "cache V");
 }
 
 } // namespace
@@ -121,10 +127,16 @@ void context_kv_materialize_head_block(
     const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
     ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace,
     cudaStream_t stream) {
-    const std::int32_t width = context.ne[1];
-    const std::int32_t batch = context.ne[2];
+    const std::int32_t hidden   = context.ne[0];
+    const std::int32_t width    = context.ne[1];
+    const std::int32_t batch    = context.ne[2];
+    const std::int32_t kv_heads = static_cast<std::int32_t>(layers.front().cache.num_kv_heads);
+    if (!((hidden == 5120 && kv_heads == 4) || (hidden == 2048 && kv_heads == 1))) {
+        throw std::invalid_argument(std::string(kOp) + ": unsupported hidden/kv_heads profile");
+    }
+    const std::int32_t kv_size = kv_heads * kHeadDim;
     require_profile(width, batch);
-    require_tensor(context, DType::BF16, kHidden, width, batch, 1, 16, "context");
+    require_tensor(context, DType::BF16, hidden, width, batch, 1, 16, "context");
     require_tensor(positions, DType::I32, width, batch, 1, 1, alignof(std::int32_t), "positions");
     require_tensor(counts, DType::I32, batch, 1, 1, 1, alignof(std::int32_t), "counts");
     require_tensor(state_slots, DType::I32, batch, 1, 1, 1, alignof(std::int32_t), "state slots");
@@ -140,10 +152,10 @@ void context_kv_materialize_head_block(
     const std::int32_t padded = static_cast<std::int32_t>(layers.front().cache.padded_capacity);
     const std::int32_t lane_capacity = layers.front().cache.lane_capacity;
     for (const ContextKVMaterializeLayerView& layer : layers) {
-        require_weight(layer.key_weight, "key weight");
-        require_weight(layer.value_weight, "value weight");
+        require_weight(layer.key_weight, hidden, kv_size, "key weight");
+        require_weight(layer.value_weight, hidden, kv_size, "value weight");
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight");
-        validate_cache(layer.cache, padded, lane_capacity);
+        validate_cache(layer.cache, kv_heads, padded, lane_capacity);
     }
     if (envelope.max_count == 0) return;
     const int columns = envelope.max_count * batch;
@@ -151,9 +163,15 @@ void context_kv_materialize_head_block(
     auto scope        = workspace.scope();
     Tensor key_scratch;
     if (detail::context_kv_materialize_uses_scratch(route))
-        key_scratch = allocate_key_scratch(workspace, columns);
-    detail::context_kv_materialize_h4_launch(context, positions, counts, state_slots, layers,
-                                             envelope, route, key_scratch, stream);
+        key_scratch = workspace.alloc(
+            DType::FP32, {kv_size, columns, static_cast<std::int32_t>(kContextKVMaterializeLayers)});
+    if (hidden == 2048) {
+        detail::context_kv_materialize_h1_2048_launch(context, positions, counts, state_slots,
+                                                      layers, envelope, route, key_scratch, stream);
+    } else {
+        detail::context_kv_materialize_h4_launch(context, positions, counts, state_slots, layers,
+                                                 envelope, route, key_scratch, stream);
+    }
 }
 
 } // namespace ninfer::ops

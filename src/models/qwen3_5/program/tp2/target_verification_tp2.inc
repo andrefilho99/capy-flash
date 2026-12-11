@@ -6,7 +6,6 @@
 
 #include "models/qwen3_5/program/program_impl.h"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 

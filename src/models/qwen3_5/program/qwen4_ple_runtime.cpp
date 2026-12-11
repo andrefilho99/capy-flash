@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <thread>
+#include <immintrin.h>
 
 namespace ninfer::models::qwen3_5::detail {
 
@@ -53,15 +55,22 @@ void Qwen4PleRuntime::construct(ProgramImpl& program, const SequencePlanImpl& pl
         // rank's PLE layer; the rounds raise them after gathering the rows post-launch.
         // Allocated before any capture (the graphs bake in the addresses).
         constexpr std::size_t kLine = 64;
-        staged_words.emplace(2 * kLine, HostMapping::Yes);
+        staged_words.emplace(3 * kLine, HostMapping::Yes);
         auto* base = static_cast<std::byte*>(staged_words->data());
         if (staged_words->device_data() != staged_words->data()) {
             throw std::logic_error("Qwen4Exp deferred PLE rows need unified addressing");
         }
-        std::fill_n(base, 2 * kLine, std::byte{0});
+        std::fill_n(base, 3 * kLine, std::byte{0});
         staged[0]                 = reinterpret_cast<std::uint32_t*>(base);
         staged[1]                 = reinterpret_cast<std::uint32_t*>(base + kLine);
-        runtime.decode_ple_staged = staged[0];
+        dflash_ready              = reinterpret_cast<std::uint32_t*>(base + 2 * kLine);
+        dflash_ids_buffer.emplace(kMaximumConcurrency * 32U * sizeof(std::int32_t),
+                                  HostMapping::Yes);
+        dflash_ids_host = static_cast<std::int32_t*>(dflash_ids_buffer->data());
+        std::fill_n(dflash_ids_host, kMaximumConcurrency * 32U, std::int32_t{0});
+        runtime.decode_ple_staged     = staged[0];
+        runtime.dflash_ple_verify_ids = dflash_ids_host;
+        runtime.dflash_ple_ready      = dflash_ready;
         if (peer) { peer_runtime.decode_ple_staged = staged[1]; }
         stager = std::make_unique<Qwen4PleStager>([this, &program] { stage_round(program); });
     }
@@ -147,8 +156,25 @@ void Qwen4PleRuntime::queue_rows(std::uint32_t lane, std::uint32_t frontier,
     queue.push_back(stage);
 }
 
+void Qwen4PleRuntime::raise_dflash_ready() noexcept {
+    if (dflash_ready != nullptr) { ops::host::raise_host_flag(dflash_ready); }
+}
+
+void Qwen4PleRuntime::queue_dflash_window(std::uint32_t lane, std::uint32_t frontier,
+                                          std::uint32_t count, std::size_t first_column) {
+    Stage stage;
+    stage.lane         = lane;
+    stage.frontier     = frontier;
+    stage.count        = count;
+    stage.first_column = first_column;
+    dflash_round_pending = true;
+    queue.push_back(stage);
+}
+
 void Qwen4PleRuntime::begin_round() {
     queue.clear();
+    dflash_round_pending = false;
+    if (dflash_ready != nullptr) { ops::host::lower_host_flag(dflash_ready); }
     // No stream waits on the words now (the previous round has synchronized): a raise that no
     // round consumed (a failed round) must not release this one before its rows are written.
     for (std::uint32_t* word : staged) {
@@ -165,9 +191,26 @@ void Qwen4PleRuntime::stage_round(const ProgramImpl& program) {
         ~Raise() { ple->raise_staged(); }
     } raise{this};
 
-    for (const Stage& stage : queue) {
-        stage_rows(program, program.active_sequence(stage.lane).ledger, stage.frontier,
-                   std::span<const TokenId>(stage.tokens.data(), stage.count), stage.first_column);
+    if (dflash_round_pending) {
+        if (dflash_ready != nullptr) {
+            unsigned spins = 0;
+            while (__atomic_load_n(dflash_ready, __ATOMIC_ACQUIRE) == 0) {
+                _mm_pause();
+                if ((++spins & 4095U) == 0U) { std::this_thread::yield(); }
+            }
+        }
+        for (const Stage& stage : queue) {
+            stage_rows(program, program.active_sequence(stage.lane).ledger, stage.frontier,
+                       std::span<const TokenId>(dflash_ids_host + stage.first_column, stage.count),
+                       stage.first_column);
+        }
+        dflash_round_pending = false;
+    } else {
+        for (const Stage& stage : queue) {
+            stage_rows(program, program.active_sequence(stage.lane).ledger, stage.frontier,
+                       std::span<const TokenId>(stage.tokens.data(), stage.count),
+                       stage.first_column);
+        }
     }
     queue.clear();
 }

@@ -22,7 +22,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 // Every kernel is instantiated per registered geometry: hidden H, E experts, top-K.
-constexpr int kRouteWarps   = 4;
+constexpr int kRouteWarps   = 2;
 constexpr int kRouteColumns = 64;
 
 __device__ __forceinline__ float dot_bf16x8(uint4 a, uint4 b) {
@@ -176,7 +176,7 @@ __global__ void __launch_bounds__(256)
     constexpr int kPerLane = E / 32;
     static_assert(E % 32 == 0 && kPerLane <= 32);
     const int lane         = static_cast<int>(threadIdx.x) & 31;
-    const std::int64_t col = static_cast<std::int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const std::int64_t col = static_cast<std::int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (col >= columns) { return; }
     pdl::wait_for_dependencies();
     pdl::trigger_dependents();
@@ -277,7 +277,7 @@ void route_launch(const Tensor& x, const Tensor& router, float* logits, Tensor& 
                                          static_cast<std::int32_t>(columns)));
     }
     CUDA_CHECK(pdl::launch_dependent(
-        {dim3((columns + 7) / 8), dim3(256), 0, stream}, moe_route_topk_kernel<E, K>,
+        {columns <= 8 ? dim3(columns) : dim3((columns + 7) / 8), columns <= 8 ? dim3(32) : dim3(256), 0, stream}, moe_route_topk_kernel<E, K>,
         static_cast<const float*>(logits), static_cast<std::int32_t>(columns),
         static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data),
         static_cast<float*>(shared_gate.data),

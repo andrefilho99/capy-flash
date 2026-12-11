@@ -37,7 +37,8 @@ void validate_spec(const RoundStateSpec& spec) {
     if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window > kMtpDecodeMaximumDrafts) {
         throw std::invalid_argument("RoundState MTP draft window exceeds the decode frame domain");
     }
-    if (spec.backend == SpeculativeBackend::DFlash2 &&
+    if ((spec.backend == SpeculativeBackend::DFlash2 ||
+         spec.backend == SpeculativeBackend::DFly2) &&
         (spec.draft_window == 0 || spec.draft_window > kDFlashDecodeMaximumDrafts)) {
         throw std::invalid_argument(
             "RoundState DFlash draft window exceeds the decode frame domain");
@@ -55,7 +56,7 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     validate_spec(spec);
     RoundStateLayout layout;
     layout.spec = spec;
-    if (!spec.causal_scoring && spec.backend == SpeculativeBackend::None) {
+    if (!spec.causal_scoring && (spec.backend == SpeculativeBackend::None || spec.backend == SpeculativeBackend::DFlash2 || spec.backend == SpeculativeBackend::DFly2)) {
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
         ordinary.ingress =
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
@@ -186,6 +187,9 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         prefill.ingress =
             builder.add(sizeof(DFlashPrefillIngress), kArenaAlign, "DFlash prefill ingress");
         prefill.local_append_count      = i32(1, "DFlash prefill local append count");
+    }
+    if (layout.spec.backend == SpeculativeBackend::DFlash2 ||
+        layout.spec.backend == SpeculativeBackend::DFly2) {
         DFlashDecodeStateLayout& decode = layout.dflash_decode.emplace();
         decode.ingress =
             builder.add(sizeof(DFlashDecodeIngress), kArenaAlign, "DFlash decode ingress");

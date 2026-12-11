@@ -109,22 +109,30 @@ constexpr std::array kShapes{
     // attention and GDN output (the [2048, 2048] of the MTP stem) and one rank's GDN q|k|v|z
     // (8 + 16 heads) take the warp-row decode routes of the Flash-Next decode rows and shared
     // expert.
-    ShapeEntry{9216, 2048, select_q8_generic},
-    ShapeEntry{2048, 4096, select_q8_generic},
-    ShapeEntry{12288, 2048, select_q8_generic},
-    ShapeEntry{64, 2048, select_q8_few_rows_wide_k},
-    ShapeEntry{640, 2048, select_q8_generic},
-    ShapeEntry{1280, 2048, select_q8_generic},
+    ShapeEntry{9216, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{2048, 4096, select_q8_qwen4_n2048_k4096},
+    ShapeEntry{12288, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{64, 2048, select_q8_qwen4_n64_k2048},
+    ShapeEntry{640, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{1280, 2048, select_q8_qwen4_rows_k2048},
     ShapeEntry{1024, 2048, select_q8_qwen4_rows_k2048},
     ShapeEntry{2048, 512, select_q8_qwen4_n2048_k512},
-    ShapeEntry{10240, 2048, select_q8_generic},
+    ShapeEntry{10240, 2048, select_q8_qwen4_rows_k2048},
     ShapeEntry{2048, 2048, select_q8_qwen4_rows_k2048},
     ShapeEntry{260, 8192, select_q8_few_rows_wide_k},
     ShapeEntry{256, 8192, select_q8_few_rows_wide_k},
     ShapeEntry{8192, 256, select_q8_generic},
-    ShapeEntry{4608, 2048, select_q8_generic},
+    ShapeEntry{4608, 2048, select_q8_qwen4_rows_k2048},
     ShapeEntry{6144, 2048, select_q8_qwen4_rows_k2048},
     ShapeEntry{32, 2048, select_q8_few_rows_wide_k},
+    // Qwen4-35B-A3B DFlash2 drafter projections (H=2048, 16Q/2KV, TP2 shards)
+    ShapeEntry{2048, 10240, select_q8_qwen4_n2048_k10240},
+    ShapeEntry{2048, 1024, select_q8_qwen4_n2048_k1024},
+    ShapeEntry{2048, 3072, select_q8_qwen4_n2048_k3072},
+    ShapeEntry{2048, 6144, select_q8_qwen4_n2048_k6144},
+    ShapeEntry{512, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{256, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{124160, 2048, select_q8_n124160_k2048},
 };
 } // namespace
 

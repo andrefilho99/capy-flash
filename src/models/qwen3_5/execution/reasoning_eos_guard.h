@@ -28,7 +28,14 @@ struct ReasoningEosGuardConfig {
     std::int32_t banned0 = -1;
     std::int32_t banned1 = -1;
     std::vector<TokenId> think_open; // the prompt suffix of a reply that starts in thinking
+    std::vector<TokenId> think_close;
 };
+
+[[nodiscard]] bool split_think_temp_enabled() noexcept;
+[[nodiscard]] float split_think_temperature() noexcept;
+[[nodiscard]] float split_answer_temperature() noexcept;
+[[nodiscard]] bool generated_has_think_close(std::span<const TokenId> ledger,
+                                           std::size_t scan_from) noexcept;
 
 // Not thread-safe against running requests: call before the first request.
 void configure_reasoning_eos_guard(ReasoningEosGuardConfig config);

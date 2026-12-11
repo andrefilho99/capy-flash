@@ -339,7 +339,8 @@ void Engine::configure_reasoning_eos_guard(bool enabled) {
         }
         config.banned0    = tokens.stop_token_ids[0];
         config.banned1    = tokens.stop_token_ids.size() > 1 ? tokens.stop_token_ids[1] : -1;
-        config.think_open = tokens.think_open;
+        config.think_open  = tokens.think_open;
+        config.think_close = tokens.think_close;
     }
     models::qwen3_5::execution::configure_reasoning_eos_guard(std::move(config));
 }

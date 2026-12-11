@@ -55,8 +55,8 @@ void dynamic_conv_output_add(const Tensor& z, const Tensor& coefficients, const 
 }
 
 std::size_t vocab_top16_workspace_bytes(std::int32_t columns) {
-    if (columns < 1 || columns > 16) {
-        throw std::invalid_argument("vocab_top16_workspace_bytes: columns must be 1..16");
+    if (columns < 1 || columns > 128) {
+        throw std::invalid_argument("vocab_top16_workspace_bytes: columns must be 1..128");
     }
     return std::size_t(columns) * detail::kVocabTopChunks * detail::kVocabTop *
            sizeof(unsigned long long);
@@ -68,7 +68,7 @@ void vocab_top16_slots(const Tensor& logits, std::int32_t first, std::int32_t sl
     require_dense(logits, DType::BF16, op, "logits");
     require_dense(pairs, DType::FP32, op, "pairs");
     const std::int32_t rows = logits.ne[0], columns = logits.ne[1], slots = pairs.ne[3];
-    require(rows >= detail::kVocabTop && columns >= 1 && columns <= 16 && logits.ne[2] == 1 &&
+    require(rows >= detail::kVocabTop && columns >= 1 && columns <= 128 && logits.ne[2] == 1 &&
                 logits.ne[3] == 1,
             op, "logits must be [V_r >= 16, C <= 16]");
     require(first >= 0 && std::int64_t(first) + rows <= (std::int64_t(1) << 24), op,
@@ -90,7 +90,7 @@ void vocab_top16_merge(const Tensor& pairs, Tensor& ids, Tensor& values, cudaStr
     require_dense(ids, DType::I32, op, "ids");
     require_dense(values, DType::FP32, op, "values");
     const std::int32_t columns = pairs.ne[2], slots = pairs.ne[3];
-    require(pairs.ne[0] == 2 && pairs.ne[1] == detail::kVocabTop && columns >= 1 && columns <= 16 &&
+    require(pairs.ne[0] == 2 && pairs.ne[1] == detail::kVocabTop && columns >= 1 && columns <= 128 &&
                 (slots == 1 || slots == 2),
             op, "pairs must be [2, 16, C, 1 or 2]");
     require(ids.ne[0] == detail::kVocabTop && ids.numel() == std::int64_t(16) * columns &&

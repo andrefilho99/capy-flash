@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
+#include "models/qwen3_5/execution/dfly2.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "core/nvtx.h"
 #include "core/device.h"
@@ -370,7 +371,8 @@ void ProgramImpl::prepare_graphs() {
     const bool qsa_split_topk =
         text_config.qwen4() && static_cast<bool>(text_config.sparse_attention);
     const auto capture_and_instantiate = [&] {
-        if (speculative_backend == SpeculativeBackend::None) {
+        if (speculative_backend == SpeculativeBackend::None ||
+            (speculative_backend == SpeculativeBackend::DFlash2 && dflash_sizes != 0)) {
             const auto ordinary_profiles = ordinary_graph_profiles(capacity, qsa_split_topk);
             validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
             const std::uint32_t ordinary_batch_limit = max_concurrency;
@@ -482,6 +484,68 @@ void ProgramImpl::prepare_graphs() {
                 }
             }
         }
+        if (speculative_backend == SpeculativeBackend::DFly2) {
+            const auto planned_profiles = dflash_graph_profiles(capacity, draft_window);
+            validate_graph_profiles(planned_profiles, capacity - 1, "DFly2");
+            representative_dflash_drafts = dflash_base_drafts;
+            std::optional<execution::ExecutionCore> peer_core;
+            std::optional<execution::TpExecution> tp_width;
+            const std::size_t width = dflash_base_drafts + 1U;
+            if (const execution::TpExecution* tp = tp_binding(); tp != nullptr) {
+                tp_width.emplace(*tp);
+                tp_width->replay_records = &*peer->replay_records_at[width];
+                peer_core.emplace(execution::ExecutionCore{
+                    peer->device, *peer_parameters, peer->work, peer->state_images->linear(),
+                    &*peer->replay_records_at[width], peer->io, peer->prefill_hidden,
+                    prefill_chunk, proposal_head});
+            }
+            execution::DFly2BatchContext dfly_state{
+                {device, parameters, work, state_images->linear(), &*replay_records_at[width], io,
+                 prefill_hidden, prefill_chunk, proposal_head, tp_width ? &*tp_width : nullptr,
+                 graph_peer_bridge(), forward_runtime()},
+                decoder->text_kv,
+                *io.dflash_decode,
+                *dflash_host_ingress,
+                *dflash_host_egress,
+                state_images->continuation_hidden_store(),
+                peer_core ? &*peer_core : nullptr,
+                peer ? &*peer->io.dflash_decode : nullptr,
+                peer ? &peer->state_images->continuation_hidden_store() : nullptr,
+                peer ? &peer->decoder->text_kv : nullptr,
+                {}};
+            const auto target_envelope = [&](std::uint32_t max_frontier) {
+                return ops::CausalAttentionExecutionEnvelope{
+                    1,
+                    static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        capacity, static_cast<std::uint64_t>(max_frontier) + dflash_base_drafts + 1ULL))};
+            };
+            const GraphExecutionProfile code_warm = planned_profiles.front();
+            const std::uint32_t warm_batches = tensor_parallel() ? max_concurrency : 1U;
+            for (std::uint32_t batch_size = 1; batch_size <= warm_batches; ++batch_size) {
+                prepare_representative(code_warm.min, batch_size);
+                synchronize_all();
+                execution::dfly2_decode_batch(dfly_state, static_cast<std::int32_t>(batch_size),
+                                              dflash_base_drafts, target_envelope(code_warm.max),
+                                              nullptr);
+                synchronize_all();
+            }
+            dflash_graphs.profiles.reserve(planned_profiles.size() * max_concurrency);
+            for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    dflash_graphs.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = dflash_graphs.profiles.back();
+                    profile.batch_size             = batch_size;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.topology_class =
+                        planned.topology_class * max_concurrency + (batch_size - 1U);
+                    execution::dfly2_capture_decode_batch(
+                        dfly_state, static_cast<std::int32_t>(batch_size), dflash_base_drafts,
+                        target_envelope(planned.max), profile.definition);
+                }
+            }
+            representative_dflash_drafts = 0;
+        }
         if (speculative_backend == SpeculativeBackend::DFlash2) {
             // One family per draft count: the base drafts for every batch size (dflash_graphs) and,
             // with the adaptive window, each count of dflash_sizes for one row. Every family runs
@@ -549,10 +613,14 @@ void ProgramImpl::prepare_graphs() {
                 }
                 representative_dflash_drafts = 0;
             };
-            capture_dflash_family(dflash_graphs, dflash_base_drafts, max_concurrency);
+            const std::uint32_t dflash_batch_limit =
+                dflash_sizes != 0 ? std::min<std::uint32_t>(max_concurrency, 4U) : max_concurrency;
+            capture_dflash_family(dflash_graphs, dflash_base_drafts, dflash_batch_limit);
             for (std::uint32_t k = 1; k <= draft_window; ++k) {
-                if (((dflash_sizes >> k) & 1U) != 0) {
-                    capture_dflash_family(dflash_wide_graphs[k], k, 1U);
+                const bool want_k1 = (k == 1U && dflash_sizes != 0 && dflash_base_drafts > 1U);
+                if (((dflash_sizes >> k) & 1U) != 0 || want_k1) {
+                    const std::uint32_t wide_batches = want_k1 ? dflash_batch_limit : 1U;
+                    capture_dflash_family(dflash_wide_graphs[k], k, wide_batches);
                 }
             }
         }
@@ -573,11 +641,12 @@ void ProgramImpl::prepare_graphs() {
                 representative_mtp_width = 0;
             }
         }
-        if (speculative_backend == SpeculativeBackend::DFlash2) {
+        if (speculative_backend == SpeculativeBackend::DFlash2 || speculative_backend == SpeculativeBackend::DFly2) {
             instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_representative,
                                      synchronize_graphs);
             for (std::uint32_t k = 1; k <= draft_window; ++k) {
-                if (((dflash_sizes >> k) & 1U) == 0) { continue; }
+                const bool want_k1 = (k == 1U && dflash_sizes != 0 && dflash_base_drafts > 1U);
+                if (((dflash_sizes >> k) & 1U) == 0 && !want_k1) { continue; }
                 // The representative lays out this family's columns.
                 representative_dflash_drafts = k;
                 instantiate_graph_family(dflash_wide_graphs[k], "DFlash window", device,

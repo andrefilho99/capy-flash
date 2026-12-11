@@ -229,6 +229,8 @@ void log_tensor_parallel(spdlog::logger& logger, const GenerationService& servic
             logger.info("tensor parallel | {} proposal head: {}",
                         engine.speculative.backend == ninfer::SpeculativeBackend::DFlash2
                             ? "DFlash2"
+                        : engine.speculative.backend == ninfer::SpeculativeBackend::DFly2
+                            ? "DFly2"
                             : "MTP",
                         load.tp_proposal_head);
         }

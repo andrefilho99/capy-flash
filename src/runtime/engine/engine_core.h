@@ -1580,9 +1580,53 @@ private:
         publish_runtime_stats();
     }
 
+    [[nodiscard]] static bool sjf_enabled() noexcept {
+        static const bool enabled = [] {
+            const char* env = std::getenv("NINFER_PREFILL_SJF");
+            return env == nullptr || std::string_view(env) != "0";
+        }();
+        return enabled;
+    }
+
+    [[nodiscard]] static double sjf_aging_tok_per_s() noexcept {
+        static const double rate = [] {
+            const char* env = std::getenv("NINFER_PREFILL_SJF_AGING_TOK_PER_S");
+            if (env == nullptr || *env == '\0') { return 4000.0; }
+            char* end = nullptr;
+            const double val = std::strtod(env, &end);
+            return (end != env && val >= 0.0) ? val : 4000.0;
+        }();
+        return rate;
+    }
+
     [[nodiscard]] FifoSnapshot pending_snapshot() const {
-        std::lock_guard lock(queue_mutex_);
-        return Scheduling::fifo_snapshot(pending_);
+        std::vector<std::shared_ptr<Request>> ordered;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (pending_.size() <= 1 || !sjf_enabled()) {
+                return Scheduling::fifo_snapshot(pending_);
+            }
+            ordered.assign(pending_.begin(), pending_.end());
+        }
+        const Clock::time_point now = Clock::now();
+        const double aging_rate = sjf_aging_tok_per_s();
+        auto score = [now, aging_rate](const std::shared_ptr<Request>& req) noexcept {
+            const double wait_s =
+                std::chrono::duration<double>(now - req->submitted).count();
+            const double credit = wait_s > 0.0 ? wait_s * aging_rate : 0.0;
+            const double tokens = static_cast<double>(req->prompt_summary.prompt_tokens);
+            return tokens > credit ? (tokens - credit) : 0.0;
+        };
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [&score](const std::shared_ptr<Request>& a,
+                                  const std::shared_ptr<Request>& b) noexcept {
+                             const double sa = score(a);
+                             const double sb = score(b);
+                             if (sa != sb) { return sa < sb; }
+                             if (a->submitted != b->submitted) { return a->submitted < b->submitted; }
+                             return a->id < b->id;
+                         });
+        return Scheduling::ordered_snapshot(std::move(ordered));
     }
 
     [[nodiscard]] bool has_pending_requests() const {

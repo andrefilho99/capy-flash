@@ -17,12 +17,12 @@
 #include "ninfer/ops/tp2/dynamic_grouped_conv.h"
 #include "ninfer/ops/tp2/rmsnorm_rope.h"
 #include "ninfer/ops/tp2/sliding_window_attention.h"
+#include "ninfer/ops/speculative_round.h"
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-constexpr std::int32_t kSplitQueryHeads = 16;
-constexpr std::int32_t kSplitKvHeads    = 4;
+// Split head counts are derived from DraftConfig (16/4 for 32/8, 8/1 for 16/2).
 
 // Rank r's operands of the split round.
 struct DraftRank {
@@ -52,19 +52,24 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
     const ExecutionContext& ec = *tp.execution;
     const auto& target         = state.execution.parameters.model.config().text;
     const auto& config         = *state.execution.parameters.model.config().draft;
+    const std::int32_t split_q_heads =
+        dimension(config.attention.num_attention_heads) / 2;
+    const std::int32_t split_kv_heads =
+        dimension(config.attention.num_key_value_heads) / 2;
     if (config.rms_norm_eps != 1e-6F || config.rope_theta != 1e7F ||
-        config.attention.head_dim != 128 || config.attention.num_attention_heads != 32 ||
-        config.attention.num_key_value_heads != 8) {
+        config.attention.head_dim != 128 ||
+        !((split_q_heads == 16 && split_kv_heads == 4) ||
+          (split_q_heads == 8 && split_kv_heads == 1))) {
         throw std::invalid_argument(
-            "DFlash2 tp2: the split drafter requires the D128 32/8 profile");
+            "DFlash2 tp2: the split drafter requires D128 with 32/8 or 16/2 heads");
     }
     const auto ranks           = draft_ranks(state);
     const int width            = k + 1;
     const int columns          = width * batch;
     const int mask_columns     = k * batch;
     const std::int32_t hidden  = dimension(target.hidden_size);
-    const std::int32_t q_rows  = kSplitQueryHeads * 128;
-    const std::int32_t kv_rows = kSplitKvHeads * 128;
+    const std::int32_t q_rows  = split_q_heads * 128;
+    const std::int32_t kv_rows = split_kv_heads * 128;
     std::array<Tensor, 2> residual, staging, positions, valid, slots;
     each_rank(ec, [&](std::size_t r) {
         const DraftRank& d        = ranks[r];
@@ -104,21 +109,43 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
                 branch[r] = workspace::dflash2_branch(work, target, config, width, batch);
                 prepare_dynamic_branch(core, residual[r], p.input_norm, config.rms_norm_eps,
                                        *p.attention_conv, branch[r]);
-                Tensor query      = work.alloc(DType::BF16, {128, kSplitQueryHeads, width, batch});
-                Tensor key        = work.alloc(DType::BF16, {128, kSplitKvHeads, width, batch});
-                Tensor value      = work.alloc(DType::BF16, {128, kSplitKvHeads, width, batch});
+                Tensor query      = work.alloc(DType::BF16, {128, split_q_heads, width, batch});
+                Tensor key        = work.alloc(DType::BF16, {128, split_kv_heads, width, batch});
+                Tensor value      = work.alloc(DType::BF16, {128, split_kv_heads, width, batch});
                 Tensor query_flat = query.view({q_rows, columns});
                 Tensor key_flat   = key.view({kv_rows, columns});
                 Tensor value_flat = value.view({kv_rows, columns});
-                ops::attn_input_proj_head_block(branch[r].prepared.view({hidden, columns}),
-                                                p.query_key_value.weight, query_flat, key_flat,
-                                                value_flat, stream);
+                if (hidden == 5120) {
+                    ops::attn_input_proj_head_block(branch[r].prepared.view({hidden, columns}),
+                                                    p.query_key_value.weight, query_flat, key_flat,
+                                                    value_flat, stream);
+                } else {
+                    Tensor qkv = work.alloc(DType::BF16, {q_rows + 2 * kv_rows, columns});
+                    project(branch[r].prepared.view({hidden, columns}), p.query_key_value, qkv, work,
+                            stream);
+                    const std::size_t col_stride = static_cast<std::size_t>(q_rows + 2 * kv_rows) * 2U;
+                    CUDA_CHECK(cudaMemcpy2DAsync(query_flat.data, static_cast<std::size_t>(q_rows) * 2U,
+                                                 qkv.data, col_stride, static_cast<std::size_t>(q_rows) * 2U,
+                                                 static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice,
+                                                 stream));
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        key_flat.data, static_cast<std::size_t>(kv_rows) * 2U,
+                        static_cast<const std::byte*>(qkv.data) + static_cast<std::size_t>(q_rows) * 2U,
+                        col_stride, static_cast<std::size_t>(kv_rows) * 2U,
+                        static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        value_flat.data, static_cast<std::size_t>(kv_rows) * 2U,
+                        static_cast<const std::byte*>(qkv.data) +
+                            static_cast<std::size_t>(q_rows + kv_rows) * 2U,
+                        col_stride, static_cast<std::size_t>(kv_rows) * 2U,
+                        static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice, stream));
+                }
                 ops::rmsnorm_rope_head_block(positions[r], p.query_norm, p.key_norm, query, key,
                                              stream);
-                Tensor attention = work.alloc(DType::BF16, {128, kSplitQueryHeads, width, batch});
+                Tensor attention = work.alloc(DType::BF16, {128, split_q_heads, width, batch});
                 ops::sliding_window_attention_head_block(
                     query, key, value, positions[r], valid[r], slots[r],
-                    {128, kSplitQueryHeads, kSplitKvHeads}, dimension(config.sliding_window),
+                    {128, split_q_heads, split_kv_heads}, dimension(config.sliding_window),
                     static_cast<float>(1.0 / std::sqrt(double(config.attention.head_dim))),
                     ranks[r].dflash->local_layer(static_cast<std::uint32_t>(layer)),
                     envelopes.local, work, attention, stream);
@@ -129,9 +156,21 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
             ops::allreduce_sum(partial, staging, ec, *tp.events);
             each_rank(ec, [&](std::size_t r) {
                 Tensor target_residual = residual[r];
-                ops::dynamic_grouped_conv_finish_add(
-                    partial[r], layer_of(r, layer).attention_conv->base_kernel,
-                    branch[r].finish_delta, target_residual, ranks[r].execution->device.stream);
+                const cudaStream_t stream = ranks[r].execution->device.stream;
+                if (hidden != 5120) {
+                    for (int b = 0; b < batch; ++b) {
+                        Tensor z_b = partial[r].slice(2, b, 1).view({hidden, width});
+                        Tensor c_b = branch[r].finish_delta.slice(2, b, 1).view(
+                            {branch[r].finish_delta.ne[0], width});
+                        Tensor r_b = target_residual.slice(2, b, 1).view({hidden, width});
+                        ops::dynamic_conv_output_add(
+                            z_b, c_b, layer_of(r, layer).attention_conv->base_kernel, r_b, stream);
+                    }
+                } else {
+                    ops::dynamic_grouped_conv_finish_add(
+                        partial[r], layer_of(r, layer).attention_conv->base_kernel,
+                        branch[r].finish_delta, target_residual, stream);
+                }
             });
         }
         {
@@ -169,9 +208,21 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
             ops::allreduce_sum(partial, staging, ec, *tp.events);
             each_rank(ec, [&](std::size_t r) {
                 Tensor target_residual = residual[r];
-                ops::dynamic_grouped_conv_finish_add(
-                    partial[r], layer_of(r, layer).mlp_conv->base_kernel, branch[r].finish_delta,
-                    target_residual, ranks[r].execution->device.stream);
+                const cudaStream_t stream = ranks[r].execution->device.stream;
+                if (hidden != 5120) {
+                    for (int b = 0; b < batch; ++b) {
+                        Tensor z_b = partial[r].slice(2, b, 1).view({hidden, width});
+                        Tensor c_b = branch[r].finish_delta.slice(2, b, 1).view(
+                            {branch[r].finish_delta.ne[0], width});
+                        Tensor r_b = target_residual.slice(2, b, 1).view({hidden, width});
+                        ops::dynamic_conv_output_add(
+                            z_b, c_b, layer_of(r, layer).mlp_conv->base_kernel, r_b, stream);
+                    }
+                } else {
+                    ops::dynamic_grouped_conv_finish_add(
+                        partial[r], layer_of(r, layer).mlp_conv->base_kernel, branch[r].finish_delta,
+                        target_residual, stream);
+                }
             });
         }
     }
@@ -179,8 +230,17 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
     each_rank(ec, [&](std::size_t r) {
         ExecutionCore& core = *ranks[r].execution;
         final_hidden[r]     = core.work.alloc(DType::BF16, {hidden, mask_columns});
-        ops::rmsnorm_pack_tail(residual[r], core.parameters.draft->final_norm, final_hidden[r],
-                               core.device.stream);
+        if (hidden == 5120) {
+            ops::rmsnorm_pack_tail(residual[r], core.parameters.draft->final_norm, final_hidden[r],
+                                   core.device.stream);
+        } else {
+            for (int b = 0; b < batch; ++b) {
+                Tensor src_b = residual[r].slice(2, b, 1).slice(1, 1, k).view({hidden, k});
+                Tensor dst_b = final_hidden[r].slice(1, b * k, k);
+                ops::rmsnorm(src_b, core.parameters.draft->final_norm, config.rms_norm_eps, false,
+                             dst_b, core.device.stream);
+            }
+        }
     });
 
     // Candidates: both ranks rank their head blocks. The rank that holds the candidate selector
@@ -206,7 +266,29 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
     if (selecting == 1) {
         scores[1] = ranks[1].execution->work.alloc(DType::FP32, {top_k, mask_columns});
     }
-    if (head0.split()) {
+    if (state.execution.qwen4 != nullptr && state.execution.qwen4->draft_head != nullptr &&
+        state.execution.qwen4->draft_head->split &&
+        state.execution.qwen4->draft_head->peer_token_ids != nullptr) {
+        const Qwen4DraftHead& dh = *state.execution.qwen4->draft_head;
+        const ProposalParameters short0{dh.prefix, std::nullopt, 0};
+        const ProposalParameters short1{dh.peer, std::nullopt, dh.prefix_rows};
+        dflash2_candidates_split(
+            final_hidden, {&short0, &short1}, false, ids[0], scores[0],
+            {&state.execution.work, &ranks[1].execution->work}, ec, *tp.events,
+            selecting == 1 ? &ids[1] : nullptr, selecting == 1 ? &scores[1] : nullptr);
+        {
+            const ScopedCurrentDevice restore;
+            ScopedCurrentDevice::select(ec.dev[0]->device);
+            Tensor ids0_flat = ids[0].view({ids[0].numel()});
+            ops::proposal_remap_token_ids(ids0_flat, dh.token_ids, dh.rows(), ec.dev[0]->stream);
+            if (selecting == 1) {
+                ScopedCurrentDevice::select(ec.dev[1]->device);
+                Tensor ids1_flat = ids[1].view({ids[1].numel()});
+                ops::proposal_remap_token_ids(ids1_flat, dh.peer_token_ids, dh.rows(),
+                                              ec.dev[1]->stream);
+            }
+        }
+    } else if (head0.split()) {
         dflash2_candidates_split(
             final_hidden, {&head0, &*ranks[1].execution->parameters.proposal}, false, ids[0],
             scores[0], {&state.execution.work, &ranks[1].execution->work}, ec, *tp.events,
