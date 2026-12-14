@@ -188,12 +188,17 @@ int main() {
                       "admission and GPU-unit fairness gates changed");
     scheduler.set_prefill_lane(0);
     failures +=
-        check(!scheduler.should_attempt_admission(true, true, true, true, false) &&
+        check(scheduler.should_attempt_admission(true, true, true, true, false) &&
+                  !scheduler.should_attempt_admission(true, true, true, true, false, true) &&
                   scheduler.choose_execution(true, true, false) == ExecutionAction::Decode &&
                   scheduler.choose_execution(true, true, true) == ExecutionAction::Prefill &&
                   scheduler.choose_execution(true, true, true, true) == ExecutionAction::Decode &&
                   scheduler.choose_execution(false, true, true, true) == ExecutionAction::Prefill,
               "prefill/decode alternation changed");
+    scheduler.set_prefill_lane(1);
+    failures += check(!scheduler.should_attempt_admission(true, true, true, true, false),
+                      "third prefill lane admission changed");
+    scheduler.clear_prefill_lane(1);
     scheduler.clear_prefill_lane(0);
 
     std::array<std::shared_ptr<SchedulerRequest>, ninfer::kMaximumEngineConcurrency> slots{};

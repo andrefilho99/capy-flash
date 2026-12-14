@@ -968,6 +968,9 @@ public:
     progress_context_transaction(runtime::CancellationFlagView cancellation);
     void finalize_context_transaction() noexcept;
     [[nodiscard]] bool has_context_transaction() const noexcept;
+    // True while an active sequence still borrows a StateImage through a Fork that the first
+    // written chunk has not settled: admission planning cannot seal against that state.
+    [[nodiscard]] bool has_unsettled_state_fork() const noexcept;
     // `masks` (structured output): the request's first-token mask; null for an unconstrained one.
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
                                                   runtime::ExecutionTiming* failed_timing = nullptr,

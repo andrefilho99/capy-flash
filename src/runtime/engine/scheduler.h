@@ -260,9 +260,10 @@ public:
 
     [[nodiscard]] bool should_attempt_admission(bool have_pending, bool admission_check_pending,
                                                 bool have_decode, bool previous_unit_was_decode,
-                                                bool context_transaction) const noexcept {
+                                                bool context_transaction,
+                                                bool unsettled_state_fork = false) const noexcept {
         return have_pending && admission_check_pending && !context_transaction &&
-               __builtin_popcountll(prefill_lane_mask_) < 2 &&
+               !unsettled_state_fork && __builtin_popcountll(prefill_lane_mask_) < 2 &&
                (!have_decode || previous_unit_was_decode);
     }
 

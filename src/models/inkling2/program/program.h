@@ -945,6 +945,8 @@ public:
     progress_context_transaction(runtime::CancellationFlagView cancellation);
     void finalize_context_transaction() noexcept;
     [[nodiscard]] bool has_context_transaction() const noexcept;
+    // Inkling 2 has no StateImage Fork that can remain unsettled across prefill chunks.
+    [[nodiscard]] bool has_unsettled_state_fork() const noexcept { return false; }
     // `masks` (structured output): the request's first-token mask; null for an unconstrained one.
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
                                                   runtime::ExecutionTiming* failed_timing = nullptr,
