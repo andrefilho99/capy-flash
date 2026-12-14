@@ -121,7 +121,11 @@ struct SpeculativeOptions {
     // probability. Rounds the policy does not decide (several rows, validation) verify
     // draft_tokens + 1, which must not exceed N + 1.
     std::uint32_t adaptive_drafts = 0;
-    ProposalHead proposal_head    = ProposalHead::Full;
+    // MTP only: column budget of a round of several rows, 0 = off. A round whose rows' base
+    // windows (draft_tokens + 1 each) would verify more columns verifies the widest window that
+    // fits, never below one draft per row, and drafts only what that window verifies.
+    std::uint32_t round_columns = 0;
+    ProposalHead proposal_head  = ProposalHead::Full;
     // Qwen4Exp MTP only: a draft token shortlist file (whitespace-separated token IDs in
     // priority order, '#' comment lines). The proposal heads score only these rows of the Text
     // output head; the verification head stays the full vocabulary, so greedy output does not
@@ -465,7 +469,15 @@ struct EngineOptions {
     // unit of t seconds the decode batch runs rounds for up to decode_share * t seconds (at least
     // one round) before the next prompt unit. 0 = one round per prompt unit (a long Flash-Next
     // prompt unit then stalls the others for seconds); 1 = equal time.
-    float decode_share          = 0.0F;
+    float decode_share = 0.0F;
+    // Prefill chunk in tokens, a multiple of 128 (the Qwen models plan at most max_context).
+    // 0 = automatic: the Qwen models plan the widest of 8192, 4096, 2048 and 1024 whose plan
+    // fits kv_capacity in the free device memory (a wider chunk prefills faster and reserves more
+    // workspace; with an automatic kv_capacity it leaves fewer KV tokens). With routed experts
+    // offloaded to the host the Engine plans 1024 without trying the others: there any chunk
+    // fits by taking expert slots, and wider prompt chunks run on workspace the slot pool lends
+    // (RoutedExpertOptions::prompt_chunk). Inkling 2 plans 1024. MemorySummary::
+    // base_prefill_chunk reports the planned chunk.
     std::uint32_t prefill_chunk = 1024;
     // Device KV lease window: a request reserves its prompt plus this many output
     // tokens (at least prefill_chunk) and grows the reservation as its answer grows. 0 reserves
@@ -1315,8 +1327,10 @@ struct GenerationResult {
     std::uint32_t reasoning_tokens = 0;
     FinishReason finish_reason     = FinishReason::None;
     std::optional<std::string> matched_stop_string;
-    std::uint32_t reused_prompt_tokens = 0;
-    PrefixReusePath prefix_reuse_path  = PrefixReusePath::Root;
+    // Prompt tokens not computed: the admitted prefix plus the ones loaded from the disk tier.
+    std::uint32_t reused_prompt_tokens       = 0;
+    std::uint32_t disk_resumed_prompt_tokens = 0;
+    PrefixReusePath prefix_reuse_path        = PrefixReusePath::Root;
     MaterializationDiagnostics materialization;
     GenerationTimings timings;
     GenerationEngineTiming engine_timing;
@@ -1383,6 +1397,11 @@ struct MemorySummary {
     std::uint32_t host_state_occupied_slots          = 0;
     std::size_t host_kv_capacity_bytes               = 0;
     std::size_t host_kv_occupied_bytes               = 0;
+    // The chunk the Engine planned the Program with (EngineOptions::prefill_chunk, at most
+    // max_context on the Qwen models) and whether the Engine chose it (EngineOptions::
+    // prefill_chunk 0). prefill_chunk above is wider when prompt chunks run on lent workspace.
+    std::uint32_t base_prefill_chunk = 0;
+    bool prefill_chunk_automatic     = false;
 };
 
 // Worker-owned monotonic nanosecond counters. Top-level Host phases are mutually exclusive;

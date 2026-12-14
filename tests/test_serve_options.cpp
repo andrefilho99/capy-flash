@@ -399,6 +399,24 @@ int main() {
         failures += check(rejected, "an out-of-domain --adaptive-draft was accepted");
     }
 
+    // --round-columns: MTP only, 1..64.
+    const ServeOptions round_columns = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp",
+                                              "--draft-tokens", "3", "--round-columns", "8"});
+    failures += check(round_columns.speculative.round_columns == 8,
+                      "--round-columns with --spec mtp was not parsed");
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--round-columns", "8"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                   "--draft-tokens", "7", "--round-columns", "8"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "mtp",
+                                   "--draft-tokens", "3", "--round-columns", "65"}}) {
+        bool rejected = false;
+        try {
+            (void)parse(args);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an out-of-domain --round-columns was accepted");
+    }
+
     const ServeOptions configured = parse({"ninfer-serve",
                                            "model.ninfer",
                                            "--no-prefix-reuse",
@@ -1290,14 +1308,59 @@ int main() {
                           !dense.elastic_kv.enabled,
                       "--profile 27b does not apply the launcher configuration");
     const ServeOptions moe35 = parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b"});
-    failures += check(moe35.tp == 2 && moe35.devices == std::vector<int>{0, 1} &&
-                          moe35.experts == ninfer::RoutedExpertBackend::Resident &&
-                          moe35.kv_cache == ninfer::KvCacheStorage::Int8Group64 &&
-                          !moe35.elastic_kv.enabled && moe35.max_context == 262144 &&
-                          moe35.max_concurrency == 1 && moe35.embedding_host &&
-                          moe35.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
-                          moe35.speculative.draft_tokens == 3,
-                      "--profile 35b-a3b does not apply the Qwen4-35B-A3B configuration");
+    failures += check(
+        moe35.tp == 2 && moe35.devices == std::vector<int>{0, 1} &&
+            moe35.experts == ninfer::RoutedExpertBackend::Resident &&
+            moe35.kv_cache == ninfer::KvCacheStorage::Int8Group64 && !moe35.elastic_kv.enabled &&
+            moe35.max_context == 262144 && moe35.max_concurrency == 1 && moe35.embedding_host &&
+            moe35.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
+            moe35.speculative.draft_tokens == 3 && moe35.speculative.round_columns == 8,
+        "--profile 35b-a3b does not apply the Qwen4-35B-A3B configuration");
+    // --prefill-chunk auto (0: the Engine picks the chunk) is the 35B profile's; an explicit
+    // number after the profile overrides it, and a number must be a positive multiple of 128.
+    failures += check(moe35.prefill_chunk == 0 &&
+                          ninfer::serve::to_engine_options(moe35).prefill_chunk == 0,
+                      "--profile 35b-a3b does not let the Engine pick the prefill chunk");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b", "--prefill-chunk", "1024"})
+                    .prefill_chunk == 1024 &&
+            parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "8192", "--profile",
+                   "35b-a3b", "--prefill-chunk", "2048"})
+                    .prefill_chunk == 2048,
+        "an explicit --prefill-chunk does not override --profile 35b-a3b");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "auto"}).prefill_chunk == 0 &&
+            defaults.prefill_chunk == 1024 &&
+            parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "256"}).prefill_chunk == 256,
+        "--prefill-chunk auto or a multiple of 128 was not parsed, or the default "
+        "is not 1024");
+    for (const char* chunk : {"0", "100", "1000", "-128", "Auto", "auto1024", ""}) {
+        if (!rejects({"ninfer-serve", "model.ninfer", "--prefill-chunk", chunk})) {
+            std::cerr << "--prefill-chunk " << chunk << " was accepted\n";
+            ++failures;
+        }
+    }
+    failures += check(serve_usage_text("ninfer-serve").find("--prefill-chunk <N|auto>") !=
+                          std::string::npos,
+                      "serve help does not offer --prefill-chunk auto");
+    // The profile's column budget is an MTP option: another --spec drops it, an explicit
+    // --round-columns overrides it.
+    for (const char* spec : {"off", "auto"}) {
+        bool parsed = true;
+        try {
+            const ServeOptions other =
+                parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b", "--spec", spec});
+            parsed = other.speculative.round_columns == 0;
+        } catch (const std::invalid_argument&) { parsed = false; }
+        failures += check(parsed, "--profile 35b-a3b with another --spec kept --round-columns");
+    }
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b", "--spec", "mtp"})
+                    .speculative.round_columns == 8 &&
+            parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b", "--round-columns", "0"})
+                    .speculative.round_columns == 0,
+        "--profile 35b-a3b: --spec mtp dropped --round-columns, or an explicit "
+        "--round-columns did not override it");
     const ServeOptions fn1 =
         parse({"ninfer-serve", "model.ninfer", "--profile", "flash-next-1gpu"});
     failures += check(

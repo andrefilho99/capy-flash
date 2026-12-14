@@ -31,8 +31,9 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
-    // More than one request: every lane holds max_context positions of its own, decoded together
-    // in one forward per step; the context cache keeps one lane's sequence and needs one lane.
+    // More than one request: the lanes share one pool of KV pages (--kv-capacity) and decode
+    // together in one forward per step; the context cache keeps one lane's sequence and needs one
+    // lane.
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumEngineConcurrency) {
         throw std::invalid_argument("Inkling 2 serves 1.." +
                                     std::to_string(kMaximumEngineConcurrency) +
@@ -170,8 +171,15 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
              device.props.name, device.props.major, device.props.minor),
                    .prefill_signature = signature},
         options.context_cost.preset_path);
+    // An automatic prefill chunk (EngineOptions::prefill_chunk 0) is 1024 here.
+    EngineOptions planned = options;
+    if (planned.prefill_chunk == 0) {
+        planned.prefill_chunk = runtime::kAutomaticPrefillChunks.back();
+    }
+    instance->prefill_chunk           = planned.prefill_chunk;
+    instance->prefill_chunk_automatic = options.prefill_chunk == 0;
     auto planner = make_sequence_planner(instance->parameters, instance->peer_parameters.get(),
-                                         execution, options);
+                                         execution, planned);
     const auto budgets = rank_free_bytes(execution);
     auto resolution    = runtime::resolve_kv_capacity_symmetric(options.kv_capacity,
                                                                 planner.capacity_curve(), budgets);

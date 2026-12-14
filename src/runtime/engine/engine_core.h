@@ -278,6 +278,8 @@ public:
         out.available_after_startup_bytes      = resolution.available_after_startup_bytes;
         out.kv_capacity_headroom_bytes         = resolution.automatic_headroom_bytes;
         out.planned_slack_bytes                = resolution.planned_slack_bytes;
+        out.base_prefill_chunk                 = instance_.prefill_chunk;
+        out.prefill_chunk_automatic            = instance_.prefill_chunk_automatic;
         return out;
     }
 
@@ -970,8 +972,10 @@ private:
         result.matched_stop_string     = request->output.matched_stop_string();
         result.timings.prepare_seconds = request->prepare_seconds;
         if (request->begin) {
-            result.reused_prompt_tokens = request->begin->reused_prompt_tokens;
-            result.prefix_reuse_path    = request->begin->prefix_reuse_path;
+            result.reused_prompt_tokens =
+                request->begin->reused_prompt_tokens + request->disk_resumed_prompt_tokens;
+            result.disk_resumed_prompt_tokens = request->disk_resumed_prompt_tokens;
+            result.prefix_reuse_path          = request->begin->prefix_reuse_path;
         }
         result.timings                 = request->generation_timings;
         result.timings.prepare_seconds = request->prepare_seconds;
@@ -1523,7 +1527,11 @@ private:
             progress.processed_prompt_tokens > suffix_tokens - request->computed_prompt_tokens) {
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
+        if (progress.disk_resumed_prompt_tokens > progress.processed_prompt_tokens) {
+            throw std::logic_error("prefill unit resumed more prompt tokens than it processed");
+        }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
+        request->disk_resumed_prompt_tokens += progress.disk_resumed_prompt_tokens;
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
         }

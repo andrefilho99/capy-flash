@@ -35,9 +35,10 @@ and leaves 1 GiB of sizing headroom (`--vram-headroom-mib` changes that margin, 
 startup of a Qwen model takes beyond its plan, which an explicit capacity leaves free too); omitting the option
 makes it follow `--max-context`. Capacity
 resolves once at startup. The startup line `capacity | KV T tokens shared by the requests, … | pages R of M
-(max-concurrency x max-context)` reports it: R pages hold the T tokens of every request together, and M is the
-most `--kv-capacity` can reserve. Without `--kv-capacity`, requests run together only while their KV fits in
-`--max-context` tokens; the pages of a prompt prefix they share count once.
+(max-concurrency x max-context) | … | prefill chunk C` reports it: R pages hold the T tokens of every request together,
+M is the most `--kv-capacity` can reserve, and C is the prefill chunk the Engine planned with, `C (auto)` when
+`--prefill-chunk auto` chose it (the widest that fits the KV capacity asked for). Without `--kv-capacity`, requests
+run together only while their KV fits in `--max-context` tokens; the pages of a prompt prefix they share count once.
 
 Admission reserves the prompt plus a lease of `--kv-lease-window` output tokens (default 4096),
 which grows at decode-round boundaries as the answer grows (see [Start the server](start.md));
@@ -82,7 +83,8 @@ Compatible prefixes are reused for both text and multimodal histories unless the
 positions, encoded-media digest, grid, and consumer spans. Media wholly inside a matched prefix
 skips Vision execution, while new suffix media is encoded normally. The pretty completion record
 shows `cache N (P%, path)` using readable path labels; JSONL retains the exact
-`prefix_cache_hit_tokens` and `prefix_reuse_path` fields. Machine paths are `root`,
+`prefix_cache_hit_tokens` and `prefix_reuse_path` fields; a prompt loaded from the disk tier counts in
+`prefix_cache_hit_tokens` (path `root`) and, on its own, in `disk_resumed_tokens`. Machine paths are `root`,
 `private_endpoint`, `private_turn_closure`, `private_response_replay`, `private_long_anchor`, and
 `shared_stable_prefix`. Reuse validation covers KV, recurrent state, hidden state, selected-backend
 state, and the exact prompt frontier. With stable `preserve_thinking=true`, the auxiliary checkpoint

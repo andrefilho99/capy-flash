@@ -76,6 +76,16 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
     return KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(value));
 }
 
+// `auto` is 0 (EngineOptions::prefill_chunk: the Engine chooses the chunk at startup).
+std::uint32_t parse_prefill_chunk(const char* text) {
+    if (std::string_view(text) == "auto") { return 0; }
+    const int value = parse_nonnegative_int(text, "prefill-chunk");
+    if (value == 0 || value % 128 != 0) {
+        throw std::invalid_argument("--prefill-chunk must be auto or a positive multiple of 128");
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
 } // namespace
 
 std::uint32_t resolve_turn_anchors(std::optional<std::uint32_t> configured,
@@ -190,7 +200,11 @@ const std::vector<ServeProfile>& serve_profiles() {
           "--lm-head-draft"}},
         // Qwen4-35B-A3B on two 16 GB GPUs: every routed expert resident in VRAM (8.65 GiB per GPU
         // in NVFP4, no CPU path and no host copy once loaded), so no elastic KV (it trades KV
-        // against offloaded expert slots).
+        // against offloaded expert slots). With --max-concurrency raised, a round of three or more
+        // requests verifies one draft each (--round-columns 8): three drafts per request cost more
+        // than they save there. The prefill chunk is the widest that fits the KV asked for (8192
+        // prefills faster than 1024, with the same greedy text, but does not fit every
+        // --max-concurrency / --kv-capacity / --vision combination).
         {"35b-a3b",
          {"--tp",
           "2",
@@ -208,11 +222,15 @@ const std::vector<ServeProfile>& serve_profiles() {
           "mtp",
           "--draft-tokens",
           "3",
+          "--round-columns",
+          "8",
           "--host-kv-mib",
           "4096",
           "--host-state-slots",
           "8",
-          "--embedding-host"}},
+          "--embedding-host",
+          "--prefill-chunk",
+          "auto"}},
         // Qwen3.8-Flash-Next on ONE 16 GB GPU (GSQ-RCO 64 GB edition, 57 GiB of RAM): the
         // flash-next configuration at one device with small RAM caches. 8 Host StateImages
         // (+0.66 GiB pinned): at one device only 1 Device StateImage fits, and with 2 Host ones
@@ -335,13 +353,19 @@ std::vector<std::string> expand_profiles(int argc, char** argv) {
             if (++i >= argc) { throw std::invalid_argument("--profile needs a value"); }
             const ServeProfile& profile                = find_profile(argv[i]);
             const std::optional<std::string_view> spec = explicit_spec(argc, argv);
-            for (const std::string_view flag :
-                 serve_profile_flags(profile.name, !profile.dflash2.empty() && !spec &&
-                                                       artifact_has_dflash2(argv[1]))) {
-                // Prompt lookup is an MTP option: a command line that picks another backend drops
-                // it.
-                if (flag == "--prompt-lookup" && spec && *spec != "mtp") { continue; }
-                head.emplace_back(flag);
+            const std::vector<std::string_view> flags  = serve_profile_flags(
+                profile.name, !profile.dflash2.empty() && !spec && artifact_has_dflash2(argv[1]));
+            for (std::size_t f = 0; f < flags.size(); ++f) {
+                // Prompt lookup and the round column budget are MTP options: a command line that
+                // picks another backend drops them.
+                if (spec && *spec != "mtp") {
+                    if (flags[f] == "--prompt-lookup") { continue; }
+                    if (flags[f] == "--round-columns") {
+                        ++f;
+                        continue;
+                    }
+                }
+                head.emplace_back(flags[f]);
             }
         } else {
             rest.push_back(arg);
@@ -378,8 +402,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--port N] [--api-key KEY|--api-key-file FILE] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] [--decode-share F] "
-           "[--prefill-chunk N] [--kv-lease-window N] [--log-stats-interval-ms N] [--device N] "
-           "[--tp 1|2 --devices A,B] "
+           "[--prefill-chunk N|auto] [--kv-lease-window N] [--log-stats-interval-ms N] "
+           "[--device N] [--tp 1|2 --devices A,B] "
            "[--context-cost-presets FILE] "
            "[--max-request-mib N] [--max-request-json-depth N] [--media-cache-mib N] "
            "[--media-live-mib N] "
@@ -418,6 +442,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
            "[--reasoning-eos-guard|--no-reasoning-eos-guard] "
            "[--chat-template FILE] [--lm-head-draft] [--prompt-lookup] [--adaptive-draft N] "
+           "[--round-columns N] "
            "[--no-thinking] "
            "[--preserve-thinking] "
            "[--cors] "
@@ -715,6 +740,11 @@ std::string serve_usage_text(const char* argv0) {
            "    With --spec dflash2: a one-request round drafts and verifies up to N\n"
            "    (1..15) tokens, as many as its recent acceptance and the measured round\n"
            "    costs favour; several requests keep --draft-tokens.\n"
+           "  --round-columns <N>\n"
+           "    With --spec mtp: a round of several requests verifies at most N columns\n"
+           "    (1..64) when --draft-tokens + 1 each would be more, each request's window\n"
+           "    the widest that fits and never below one draft; changes rounding, not the\n"
+           "    method. default: 0 (off)\n"
            "\n"
            "Loop contrast (Inkling 2):\n"
            "  --loopcd <off|hidden|logits|adaptive>\n"
@@ -733,9 +763,13 @@ std::string serve_usage_text(const char* argv0) {
            "    Reference pass, before the last (default 1).\n"
            "\n"
            "Prefill and response store:\n"
-           "  --prefill-chunk <N>\n"
-           "    Prefill chunk size in tokens, a multiple of 128.\n"
-           "    default: 1024\n"
+           "  --prefill-chunk <N|auto>\n"
+           "    Prefill chunk size in tokens, a multiple of 128. auto: the widest of 8192, 4096, "
+           "2048 and 1024 whose plan fits the KV capacity asked for (wider chunks prefill faster "
+           "and take more VRAM; with --kv-capacity auto they leave fewer KV tokens); 1024 with "
+           "routed experts offloaded to the host (wider prompt chunks run on lent expert slots) "
+           "and on Inkling 2. The startup capacity line reports the chunk.\n"
+           "    default: 1024 (--profile 35b-a3b: auto)\n"
            "  --decode-share <F>\n"
            "    While a prompt runs, the requests already decoding get F times the time of each "
            "prompt unit (at least one decode round per unit); 1 gives both equal time.\n"
@@ -1067,8 +1101,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.kv_lease_window_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-lease-window"), "kv-lease-window"));
         } else if (arg == "--prefill-chunk") {
-            options.prefill_chunk = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
+            options.prefill_chunk = parse_prefill_chunk(require_value("--prefill-chunk"));
         } else if (arg == "--context-cost-presets") {
             options.context_cost_presets = require_value("--context-cost-presets");
             if (options.context_cost_presets.empty()) {
@@ -1490,6 +1523,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--adaptive-draft") {
             options.speculative.adaptive_drafts = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--adaptive-draft"), "adaptive-draft"));
+        } else if (arg == "--round-columns") {
+            options.speculative.round_columns = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--round-columns"), "round-columns"));
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--chat-template") {
@@ -1608,9 +1644,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.constraint_limits.max_items == 0) {
         throw std::invalid_argument("--constraint-max-items must be positive");
-    }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
     }
     product::validate_speculative_cli_options(options.speculative);
     if (loopcd_omega) {
