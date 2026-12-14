@@ -574,9 +574,10 @@ private:
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
         }
         snapshot.prefilling_requests = 0;
-        if (const auto lane = scheduler_.prefill_lane();
-            lane && slots_[*lane] != nullptr && !slots_[*lane]->capture_pending) {
-            snapshot.prefilling_requests = 1;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (scheduler_.has_prefill_lane(lane) && slots_[lane] != nullptr && !slots_[lane]->capture_pending) {
+                ++snapshot.prefilling_requests;
+            }
         }
         snapshot.materializing_requests = materializing_.has_value() ? 1U : 0U;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1122,7 +1123,7 @@ private:
                                              /*cancelled=*/true);
             request->generation_timings = settled.timings;
             request->speculative_stats  = std::move(settled.speculative);
-            if (scheduler_.prefill_lane() == lane) { scheduler_.clear_prefill_lane(lane); }
+            if (scheduler_.has_prefill_lane(lane)) { scheduler_.clear_prefill_lane(lane); }
             append_output(request, request->output.commit_preview());
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             complete_success(request, FinishReason::Cancelled);
@@ -1544,7 +1545,7 @@ private:
             throw std::logic_error("runtime Begin summary differs from committed admission");
         }
         const std::uint32_t lane = request->lane->value;
-        if (scheduler_.prefill_lane() == lane) {
+        if (scheduler_.has_prefill_lane(lane)) {
             scheduler_.clear_prefill_lane(lane);
             request_admission_check();
         }
@@ -1559,7 +1560,8 @@ private:
     run_prefill_step(const std::array<bool, kMaximumEngineConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
         EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
-        const auto prefill_lane = scheduler_.prefill_lane();
+        const auto prefill_lane = scheduler_.pick_prefill_lane(
+            slots_, max_concurrency_, Clock::now(), sjf_aging_tok_per_s(), sjf_enabled());
         if (!prefill_lane) { throw std::logic_error("no request owns staged prefill"); }
         const std::uint32_t lane = *prefill_lane;
         const auto request       = slots_[lane];
@@ -2628,13 +2630,8 @@ private:
                 }
                 membership = scheduler_.build_round_membership(slots_, max_concurrency_);
 
-                bool prefill_runnable = false;
-                if (const auto lane = scheduler_.prefill_lane(); lane) {
-                    if (slots_[*lane] == nullptr || !slots_[*lane]->is_prefilling()) {
-                        throw std::logic_error("prefill owner has no active Engine request");
-                    }
-                    prefill_runnable = !slots_[*lane]->capture_pending;
-                }
+                const bool prefill_runnable = scheduler_.pick_prefill_lane(
+                    slots_, max_concurrency_, Clock::now(), sjf_aging_tok_per_s(), sjf_enabled()).has_value();
                 if (!prefill_runnable || membership.empty()) { decode_owed = 0.0; }
                 const ExecutionAction action =
                     scheduler_.choose_execution(!membership.empty(), prefill_runnable,

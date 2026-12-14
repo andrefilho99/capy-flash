@@ -261,7 +261,8 @@ public:
     [[nodiscard]] bool should_attempt_admission(bool have_pending, bool admission_check_pending,
                                                 bool have_decode, bool previous_unit_was_decode,
                                                 bool context_transaction) const noexcept {
-        return have_pending && admission_check_pending && !context_transaction && !prefill_lane_ &&
+        return have_pending && admission_check_pending && !context_transaction &&
+               __builtin_popcountll(prefill_lane_mask_) < 2 &&
                (!have_decode || previous_unit_was_decode);
     }
 
@@ -278,8 +279,37 @@ public:
         return have_decode ? ExecutionAction::Decode : ExecutionAction::Wait;
     }
 
-    [[nodiscard]] std::optional<std::uint32_t> prefill_lane() const noexcept {
-        return prefill_lane_;
+    [[nodiscard]] bool has_prefill_lane(std::uint32_t lane) const noexcept {
+        return lane < 64 && ((prefill_lane_mask_ & (std::uint64_t{1} << lane)) != 0);
+    }
+
+    template <class Slots, class TimePoint>
+    [[nodiscard]] std::optional<std::uint32_t> pick_prefill_lane(const Slots& slots,
+                                                                 std::uint32_t max_concurrency,
+                                                                 TimePoint now,
+                                                                 double aging_rate,
+                                                                 bool sjf) const {
+        std::optional<std::uint32_t> best;
+        double best_score = 0.0;
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (!has_prefill_lane(lane)) { continue; }
+            const auto& req = slots[lane];
+            if (req == nullptr || !req->is_prefilling()) {
+                throw std::logic_error("prefill owner has no active Engine request");
+            }
+            if (req->capture_pending) { continue; }
+            if (!sjf) { return lane; }
+            const double wait_s =
+                std::chrono::duration<double>(now - req->submitted).count();
+            const double credit = wait_s > 0.0 ? wait_s * aging_rate : 0.0;
+            const double rem = static_cast<double>(req->prompt_summary.prompt_tokens);
+            const double score = rem > credit ? (rem - credit) : 0.0;
+            if (!best || score < best_score) {
+                best = lane;
+                best_score = score;
+            }
+        }
+        return best;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> protection_epoch() const noexcept {
@@ -287,15 +317,16 @@ public:
     }
 
     void set_prefill_lane(std::uint32_t lane) {
-        if (prefill_lane_) { throw std::logic_error("multiple requests own staged prefill"); }
-        prefill_lane_ = lane;
+        if (lane >= 64) { throw std::logic_error("prefill lane out of range"); }
+        if (has_prefill_lane(lane)) { throw std::logic_error("lane already owns staged prefill"); }
+        prefill_lane_mask_ |= (std::uint64_t{1} << lane);
     }
 
     void clear_prefill_lane(std::uint32_t lane) {
-        if (!prefill_lane_ || *prefill_lane_ != lane) {
+        if (!has_prefill_lane(lane)) {
             throw std::logic_error("request does not own staged prefill");
         }
-        prefill_lane_.reset();
+        prefill_lane_mask_ &= ~(std::uint64_t{1} << lane);
     }
 
     void observe_fifo_head(std::optional<std::uint64_t> request_id) noexcept {
@@ -386,13 +417,13 @@ public:
     }
 
     void reset() noexcept {
-        prefill_lane_.reset();
+        prefill_lane_mask_ = 0;
         fifo_head_id_.reset();
         protection_.reset();
     }
 
 private:
-    std::optional<std::uint32_t> prefill_lane_;
+    std::uint64_t prefill_lane_mask_ = 0;
     std::optional<std::uint64_t> fifo_head_id_;
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;
