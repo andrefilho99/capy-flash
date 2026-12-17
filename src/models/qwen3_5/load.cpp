@@ -145,9 +145,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->weights.vision = loading::bind_vision(bindings, *out->config.vision, text);
     }
     if (text.qwen4()) {
-        if (out->config.draft || options.proposal_enabled()) {
-            throw artifact::ArtifactError("Qwen4Exp supports MTP speculation only");
-        }
         out->weights.qwen4 = loading::bind_qwen4_text(bindings, text);
         if (out->config.mtp) { out->weights.qwen4_mtp = loading::bind_qwen4_mtp(bindings, text); }
     } else if (out->config.mtp) {
